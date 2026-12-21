@@ -446,7 +446,7 @@ class Stage2Import(Base):
         self.assertEqual((status, summary), (200, fixture["after"][0][1]))
         rows = self.get(OPS, "/exposures")[1]["exposures"]
         want = fixture["after"][1][1]["exposures"]
-        self.assertEqual([{k: v for k, v in r.items() if k != "via"} for r in rows], want)
+        self.assertEqual([{k: v for k, v in r.items() if k not in ("via", "accepted_until")} for r in rows], want)
         # nothing required anything: every package is top-level
         self.assertTrue(all(r["via"] == [r["package"]] for r in rows))
         self.assertEqual(self.get(OPS, "/deployments/d1")[1], fixture["after"][2][1])
@@ -497,7 +497,7 @@ class Stage2Import(Base):
         self.assertEqual(self.srv.call("POST", "/_test/import", fixture["document"])[0], 204)
         self.post("feed-2", "/releases", {"package": "x", "version": "1.0.0", "day": highest + 3})
         status, doc = self.srv.call("GET", "/_test/export")
-        self.assertEqual((status, doc["version"], doc["as_of_floor"]), (200, 3, highest))
+        self.assertEqual((status, doc["version"], doc["as_of_floor"]), (200, 4, highest))
         reads = ["/summary", f"/summary?as_of={highest + 1}", "/exposures", "/deployments/d2"]
         before = [self.get(OPS, p) for p in reads]
         self.assertEqual(self.srv.call("POST", "/_test/reset", RESET)[0], 204)

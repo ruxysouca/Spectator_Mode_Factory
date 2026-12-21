@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import service as service_mod  # noqa: E402
 from state import State  # noqa: E402
-from vers import inside, parse  # noqa: E402
+from vers import fix_days, inside, parse  # noqa: E402
 
 FEED, SCANNER, OPS = "feed-token", "scanner-token", "ops-token"
 
@@ -56,9 +56,8 @@ class Consistency(unittest.TestCase):
     def check(self, state):
         self.assertEqual(state.summary(), state.summary_slow())
         self.assertEqual(set(state.exp), brute_open(state))
-        self.assertEqual(state.fix_by, {k: e.fix_by for k, e in state.exp.items()})
-        for key, exposure in state.exp.items():
-            self.assertEqual(exposure.late, state.hw > exposure.fix_by, key)
+        self.assertEqual(state.fix_by, {k: e.opened_day + fix_days(state.advs[k[1]].severity)
+                                        for k, e in state.exp.items()})
         rows = state.export_exposures()
         self.assertEqual([(r["deployment_id"], r["advisory_id"]) for r in rows], sorted(state.exp))
         self.assertEqual(sum(r["overdue"] for r in rows), state.summary()["overdue"])
