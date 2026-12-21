@@ -20,6 +20,17 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def header_text(value):
+    """http.server decodes header bytes as Latin-1; recover the UTF-8 text a client sent so a
+    key is measured in characters, not bytes."""
+    if value is None:
+        return None
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return value
+
+
 def make_handler(service: Service):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -58,7 +69,7 @@ def make_handler(service: Service):
                 raw = b""
             status, body = service.handle(
                 self.command, self.path, self.headers.get("Authorization"),
-                self.headers.get("Idempotency-Key"), raw)
+                header_text(self.headers.get("Idempotency-Key")), raw)
             self.send_response(status)
             if status != 204:
                 self.send_header("Content-Type", "application/json")
