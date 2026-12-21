@@ -16,7 +16,7 @@ import time
 from urllib.parse import parse_qsl, unquote
 
 import baseline
-from deps import Context, SearchLimit, Shared, bundle, valid
+from deps import Context, Forced, SearchLimit, Shared, bundle, valid
 from state import State
 from store import Store
 from vers import ECOSYSTEMS, VersionError, inside, is_id, is_name, parse
@@ -39,14 +39,14 @@ FORMAT = "exposure-state"
 FORMAT_VERSION = 3                       # versions 1 and 2 are the earlier stages' formats
 IMPORTABLE_VERSIONS = (1, 2, 3)
 MAX_REQUIRES = 10
-PLAN_SECONDS = 0.30                      # how long a plan request searches for proofs (rule 4)
+PLAN_SECONDS = 0.20                      # how long a plan request searches for proofs (rule 4)
 GRACE_SECONDS = 0.08                     # what the baseline may still search after the planner failed
-FILL_SECONDS = 0.08                      # how long filling the slots of an unproven plan may take
+FILL_SECONDS = 0.04                      # how long filling the slots of an unproven plan may take
 REQUEST_SECONDS = 0.45                   # a request's whole budget: past it a fill gets MIN_FILL only
 MIN_FILL_SECONDS = 0.02
 QUEUED_FILL_SECONDS = 0.008              # the fill of a request that waited its budget out in the queue
-GIVE_UP_FILL_SECONDS = 1.0               # the fill of a plan whose rule 4 proof was given up
-PROOF_SECONDS = 15.0                     # the longest a request goes on proving rule 4 past its budget
+GIVE_UP_FILL_SECONDS = 0.05              # the fill of a plan whose rule 4 proof was given up
+PROOF_UNTIL = 0.90                      # the longest a request goes on proving rule 4 past its budget
 
 
 class HttpError(Exception):
@@ -682,7 +682,7 @@ class Service:
                 plan = self._run_planner(_planner, day, slots, shared)
                 verdict = self._verify_plan(day, slots, plan, shared)
                 if verdict is not False:
-                    return plan if verdict else self._finish(day, slots, plan, shared)
+                    return plan if verdict else self._finish(day, slots, plan, shared, started)
                 self._warn(f"planner broke rule 3 or 4 on day {day} (slots {slots}); "
                            "using the baseline policy")
             except Exception as err:  # pylint: disable=broad-except
@@ -694,25 +694,24 @@ class Service:
             shared.deadline = max(shared.deadline, time.monotonic() + GRACE_SECONDS)
         plan = self._run_planner(baseline, day, slots, shared)
         if self._verify_plan(day, slots, plan, shared) is None:
-            return self._finish(day, slots, plan, shared)
+            return self._finish(day, slots, plan, shared, started)
         return plan
 
     def _is_full(self, day, slots, plan) -> bool:
         tally = self._tally(day, slots, plan)
         return tally is not None and tally[2] == slots
 
-    def _finish(self, day, slots, plan, shared):
+    def _finish(self, day, slots, plan, shared, arrived):
         """`plan` (rules 1 to 3 hold, rule 4 not settled before the deadline) made right: first a
         short fill to every slot; if that falls short, the proof goes on without the deadline
-        (node budgets growing, at most PROOF_SECONDS in all), and every witness it finds, a set of
+        (node budgets growing, until PROOF_UNTIL seconds after the request arrived), and every witness it finds, a set of
         upgrades of one deployment that rule 3 allows and that closes an exposure, joins the
         plan, until none is left. Only when that proof itself runs out of nodes and time is
         the plan returned unproven (logged)."""
-        started = time.monotonic()
         filled = self._fill(day, slots, plan, None)
         if self._is_full(day, slots, filled):
             return filled
-        shared.deadline = started + PROOF_SECONDS
+        shared.deadline = max(arrived + PROOF_UNTIL, time.monotonic() + 0.1)
         limit = 20000
         plan = list(filled)
         while True:
@@ -730,8 +729,8 @@ class Service:
                 plan.extend((dep_id, pk, key) for pk, key in changes.items())
                 continue
             if shared.expired():
-                self._warn(f"rule 4 not settled on day {day} (slots {slots}) after "
-                           f"{PROOF_SECONDS:.0f} s; filling the slots rule 3 allows")
+                self._warn(f"rule 4 not settled on day {day} (slots {slots}) within "
+                           f"{PROOF_UNTIL} s; filling the slots rule 3 allows")
                 return self._fill(day, slots, plan, None, GIVE_UP_FILL_SECONDS)
             limit = min(limit * 4, 20_000_000)
 
@@ -826,11 +825,19 @@ class Service:
             if not wanted:
                 continue
             run = self._running(dep_id)
+            least = None
+            if state.req:
+                sig = tuple(sorted(run.items()))
+                least = shared.forced.get(sig)
+                if least is None:
+                    least = shared.forced[sig] = Forced(run, state.req, shared)
             context = None
             at = {pk: i for i, pk in enumerate(run)}
             # last packages first: what cannot move there rules out what needs it, later
             for pk, lists in sorted(wanted.items(), key=lambda item: -at[item[0]]):
                 targets = lists[0] if len(lists) == 1 else tuple(sorted(set().union(*lists)))
+                if least is not None and least.bound(pk, mine or {}, groups) > remaining:
+                    continue          # moving it drags along more than the slots left
                 if not state.req:
                     for key in targets:
                         if pk[0] == "plain" or (pk, key) in groups or remaining >= 1:

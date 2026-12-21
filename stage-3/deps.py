@@ -40,6 +40,7 @@ class Shared(dict):
         self.requires = requires
         self.deadline = deadline
         self.memo: dict = {}
+        self.forced: dict = {}            # inventory -> Forced
         self.repairs: dict = {}           # (kind, package, its running key, ...) -> moves that mend an edge
         self.dead: dict = {}              # inventory and plan -> upgrade -> [(paid answers, budget)]
         self.hits = self.misses = 0
@@ -51,6 +52,118 @@ class Shared(dict):
 def holds(key, low, high) -> bool:
     """Whether version `key` is inside the requirement's range."""
     return (low is None or key >= low) and (high is None or key < high)
+
+
+INF = 1 << 30
+
+
+class Forced:
+    """What moving one package of a deployment drags along, from the running versions alone, so
+    that `bundle` can prove "none" without a search. `T(p)` are the releases newer than
+    `running[p]` that rule 3 lets exist here (they require installed packages only). Moving `p`
+    forces `q` when every `T(p)` release has a requirement on `q` that `running[q]` fails, and
+    moving `q` forces `p` when `p`'s running release requires `q` and every `T(q)` release fails
+    that range. `bound(p, ...)` is the number of slots that must be spent to move `p`: the
+    forced packages not already in the plan, non-plain ones free when one of their `T` releases
+    is paid; INF when one of them cannot move at all."""
+
+    def __init__(self, running: dict, requires: dict, releases):
+        self.running, self.requires, self.releases = running, requires, releases
+        self._t: dict = {}
+        self._succ: dict = {}
+        self._closure: dict = {}
+        self._inc: dict | None = None
+
+    def T(self, pk) -> tuple:
+        found = self._t.get(pk)
+        if found is None:
+            running = self.running
+            keys = self.releases.get(pk, ())
+            requires = self.requires
+            found = self._t[pk] = tuple(
+                t for t in keys[bisect.bisect_right(keys, running[pk]):]
+                if all(r[0] in running for r in requires.get((pk, t), ())))
+        return found
+
+    def succ(self, pk) -> tuple:
+        found = self._succ.get(pk)
+        if found is not None:
+            return found
+        running, requires = self.running, self.requires
+        out = set()
+        moves = self.T(pk)
+        if moves:
+            first = [(q, lo, hi) for q, lo, hi in requires.get((pk, moves[0]), ())
+                     if q in running and not holds(running[q], lo, hi)]
+            for q, _, _ in first:
+                if all(any(d == q and not holds(running[q], lo, hi)
+                           for d, lo, hi in requires.get((pk, t), ())) for t in moves[1:]):
+                    out.add(q)
+        if self._inc is None:
+            self._inc = {}
+            for src, key in running.items():
+                for dst, lo, hi in requires.get((src, key), ()):
+                    if dst in running:
+                        self._inc.setdefault(dst, []).append((src, lo, hi))
+        for src, lo, hi in self._inc.get(pk, ()):
+            if all(not holds(t, lo, hi) for t in moves):
+                out.add(src)
+        out.discard(pk)
+        found = self._succ[pk] = tuple(out)
+        return found
+
+    def closure(self, pk) -> tuple:
+        """`pk` and everything its move forces, through packages of any kind."""
+        found = self._closure.get(pk)
+        if found is None:
+            seen, stack = {pk}, [pk]
+            while stack:
+                for q in self.succ(stack.pop()):
+                    if q not in seen:
+                        seen.add(q)
+                        stack.append(q)
+            found = self._closure[pk] = tuple(seen)
+        return found
+
+    def bound(self, pk, chosen, paid, touched=None) -> int:
+        """Slots needed at least to move `pk` (not chosen); `touched` collects the `paid`
+        questions the answer depends on. Packages already in the plan are not counted and
+        pass nothing on (they move to a version the plan chose, whatever the running one
+        forces)."""
+        if not chosen:
+            members = self.closure(pk)
+        else:
+            seen, stack = {pk}, [pk]
+            while stack:
+                m = stack.pop()
+                if m in chosen:
+                    continue
+                for q in self.succ(m):
+                    if q not in seen:
+                        seen.add(q)
+                        stack.append(q)
+            members = seen
+        total = 0
+        for m in members:
+            if m in chosen:
+                continue
+            moves = self.T(m)
+            if not moves:
+                return INF
+            if m[0] == "plain":
+                total += 1
+                continue
+            free = False
+            for v in moves:
+                there = (m, v) in paid
+                if touched is not None:
+                    touched[(m, v)] = there
+                if there:
+                    free = True
+                    break
+            if not free:
+                total += 1
+        return total
 
 
 def via(running: dict, requires: dict) -> dict:
@@ -169,6 +282,12 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
     touched: dict = {}                   # the (P, V) in paid questions the search asked
     base = {**running, **chosen}
     fixed = set(chosen)
+    if shared is not None:
+        least = shared.forced.get(memo_key[0])
+        if least is None:
+            least = shared.forced[memo_key[0]] = Forced(running, requires, releases)
+    else:
+        least = Forced(running, requires, releases)
     budget = [limit]
     failed: dict = {}          # state -> whether the failure was only for lack of depth
 
@@ -310,6 +429,9 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
             entries.append((dict(touched), None if answer is None else dict(answer), price, upto,
                             smallest))
 
+    if least.bound(package, fixed, paid, touched) > remaining:
+        remember(None)                       # moving it drags along more than the slots left
+        return None
     free = len(running) - len(fixed & running.keys())
     for depth in (range(free - 1, free) if any_set else range(0, free)):
         deeper = False
