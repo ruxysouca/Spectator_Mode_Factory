@@ -32,14 +32,12 @@ def _fix_days(severity: int) -> int:
     return 7 if severity >= 90 else 30 if severity >= 70 else 90 if severity >= 40 else 180
 
 
-def starting_policy(day, slots, deployments, releases, advisories, fix_by, release_text=None):
+def starting_policy(day, slots, deployments, releases, advisories, fix_by):
     """Spec §14 as stage 2 changes it, behind the planner's signature."""
     ranked = []
     for (deployment_id, advisory_id), due in fix_by.items():
         deployment, advisory = deployments[deployment_id], advisories[advisory_id]
         if day % 7 not in deployment.windows:
-            continue
-        if any(start <= day <= until for start, until in deployment.freezes):
             continue
         weight = (deployment.criticality * advisory.severity
                   * (10 if advisory.exploited_day is not None else 1)
@@ -49,7 +47,7 @@ def starting_policy(day, slots, deployments, releases, advisories, fix_by, relea
     chosen, paid, used = {}, set(), 0
     for _, deployment_id, advisory_id in ranked:
         advisory = advisories[advisory_id]
-        package = advisory.pkg
+        package = advisory.package
         if (deployment_id, package) in chosen:
             continue
         running = deployments[deployment_id].packages[package]
@@ -61,7 +59,7 @@ def starting_policy(day, slots, deployments, releases, advisories, fix_by, relea
                     continue                            # a later paid release may fit
                 used += 1
                 paid.add((package, target))
-            chosen[deployment_id, package] = Upgrade(deployment_id, *package, target)
+            chosen[deployment_id, package] = Upgrade(deployment_id, package, target)
             break
     return list(chosen.values())
 
@@ -86,7 +84,7 @@ class StandIn:
     def _refresh(self, deployment_id, day):
         packages = self.deployments[deployment_id]["packages"]
         holds = {a for a, adv in self.advisories.items()
-                 if adv.pkg in packages and _inside(packages[adv.pkg], adv.ranges)}
+                 if adv.package in packages and _inside(packages[adv.package], adv.ranges)}
         for key in [k for k in self.opened if k[0] == deployment_id and k[1] not in holds]:
             del self.opened[key]
         for advisory_id in holds:
@@ -122,7 +120,7 @@ class StandIn:
             return 201, {}
         if parts[-1] == "exploited":
             old = self.advisories[parts[1]]
-            self.advisories[parts[1]] = Advisory(old.pkg, old.ranges, old.severity,
+            self.advisories[parts[1]] = Advisory(old.package, old.ranges, old.severity,
                                                  old.likelihood, day)
         elif parts[-1] == "changes":
             row = self.deployments[parts[1]]
@@ -141,21 +139,22 @@ class StandIn:
         return 200, {}
 
     def _plan(self, day, slots):
+        working = {d for d in self.deployments
+                   if not any(start <= day <= end for start, end in self.frozen.get(d, ()))}
         inputs = (
             day, slots,
-            {d: Deployment(row["criticality"], row["windows"], row["packages"],
-                           tuple(self.frozen.get(d, ())))
-             for d, row in self.deployments.items()},
+            {d: Deployment(row["criticality"], row["windows"], row["packages"])
+             for d, row in self.deployments.items() if d in working},
             {p: tuple(v for v in versions if (p, v) not in self.yanked)
              for p, versions in self.releases.items()},
             self.advisories,
-            {key: self._due(key) for key in self.opened})
+            {key: self._due(key) for key in self.opened if key[0] in working})
         started = time.perf_counter()
         upgrades = self.policy(*inputs)
         self.slowest_plan = max(self.slowest_plan, time.perf_counter() - started)
         return {"day": day, "slots": slots, "upgrades": [
-            {"deployment_id": u.deployment_id, "ecosystem": u.ecosystem,
-             "package": u.package, "version": self.text[(u.ecosystem, u.package), u.version]}
+            {"deployment_id": u.deployment_id, "ecosystem": u.package[0],
+             "package": u.package[1], "version": self.text[u.package, u.version]}
             for u in upgrades]}
 
     def get(self, _path, _token, **_params):
@@ -163,10 +162,10 @@ class StandIn:
         rows = []
         for key in sorted(self.opened):
             advisory = self.advisories[key[1]]
-            ecosystem, package = advisory.pkg
+            ecosystem, package = advisory.package
             rows.append({"deployment_id": key[0], "advisory_id": key[1],
                          "ecosystem": ecosystem, "package": package,
-                         "version": self.deployments[key[0]]["written"][advisory.pkg],
+                         "version": self.deployments[key[0]]["written"][advisory.package],
                          "opened_day": self.opened[key], "fix_by": self._due(key),
                          "exploited": advisory.exploited_day is not None,
                          "overdue": self.accepted > self._due(key)})
@@ -220,7 +219,7 @@ def _fleet(rng, packages, per_deployment, releases_each, advisories, ranges_each
             rng.randint(0, 100), rng.randint(0, 1000), None)
     by_package = {}
     for advisory_id, advisory in table.items():
-        by_package.setdefault(advisory.pkg, []).append((advisory_id, advisory))
+        by_package.setdefault(advisory.package, []).append((advisory_id, advisory))
     fix_by = {(d, a): rng.randint(0, 40)
               for d, dep in deployments.items() for name, running in dep.packages.items()
               for a, adv in by_package.get(name, ()) if _inside(running, adv.ranges)}

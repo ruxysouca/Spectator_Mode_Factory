@@ -1,8 +1,8 @@
 """Patch planner (DESIGN.md, "Planner contract"). Pure and deterministic: no I/O, no clock.
 
 A package is keyed (ecosystem, name) and a version is any key that orders the versions of its
-package, equal exactly for the same version. Frozen deployments are passed over; the caller
-leaves yanked releases out.
+package, equal exactly for the same version. The caller leaves out deployments that are frozen
+today and releases that are yanked.
 
 Slots (spec stage 2, "Plans"): each `plain` upgrade takes one; the upgrades of any other
 package to one version take one together, on however many deployments. So the plan is chosen
@@ -32,8 +32,6 @@ from heapq import heapify, heappop, heappush, heappushpop
 from itertools import accumulate
 from operator import sub
 
-INTERFACE = 2                 # shared with baseline.py; the service checks it
-
 P = tuple[str, str]           # (ecosystem, name)
 V = tuple                     # orders the versions of one package
 
@@ -45,12 +43,11 @@ class Deployment:
     criticality: int
     windows: tuple[int, ...]
     packages: dict[P, V]            # package -> running version
-    freezes: tuple[tuple[int, int], ...] = ()       # (from, until) days, both included
 
 
 @dataclass(frozen=True)
 class Advisory:
-    pkg: P
+    package: P
     ranges: tuple[tuple[V | None, V | None], ...]   # (introduced, fixed); fixed excluded
     severity: int
     likelihood: int                 # per mille
@@ -60,8 +57,7 @@ class Advisory:
 @dataclass(frozen=True)
 class Upgrade:
     deployment_id: str
-    ecosystem: str
-    package: str
+    package: P
     version: V
 
 
@@ -333,20 +329,18 @@ def _fill(draft: _Draft, singles: list[tuple], groups: list[_Alike]) -> None:
 
 def plan(day: int, slots: int, deployments: dict[str, Deployment],
          releases: dict[P, tuple[V, ...]], advisories: dict[str, Advisory],
-         fix_by: dict[tuple[str, str], int], release_text: dict | None = None) -> list[Upgrade]:
+         fix_by: dict[tuple[str, str], int]) -> list[Upgrade]:
     """The upgrades for `day`.
 
     `releases[package]` holds the releases that may be planned, ascending; `fix_by` has one
     entry per open exposure, keyed (deployment_id, advisory_id). No input is changed.
-    `release_text` is part of the shared interface and not needed here.
     """
     if slots <= 0:
         return []
     weekday = day % 7
     patchable = {deployment_id for deployment_id, deployment in deployments.items()
-                 if weekday in deployment.windows
-                 and not any(start <= day <= until for start, until in deployment.freezes)}
-    package_of = {advisory_id: advisory.pkg for advisory_id, advisory in advisories.items()}
+                 if weekday in deployment.windows}
+    package_of = {advisory_id: advisory.package for advisory_id, advisory in advisories.items()}
 
     held: dict[tuple[str, P], list[tuple[str, int]]] = {}
     for (deployment_id, advisory_id), due in fix_by.items():
@@ -365,8 +359,8 @@ def plan(day: int, slots: int, deployments: dict[str, Deployment],
     members: dict[P, list[tuple[str, Advisory]]] = {package: [] for package in wanted}
     for advisory_id in sorted(advisories):
         advisory = advisories[advisory_id]
-        if advisory.pkg in wanted:
-            members[advisory.pkg].append((advisory_id, advisory))
+        if advisory.package in wanted:
+            members[advisory.package].append((advisory_id, advisory))
     forecast = _Forecast()
     packages = {package: _Package(releases.get(package, ()), members[package], forecast)
                 for package in sorted(wanted)}
@@ -440,9 +434,9 @@ def plan(day: int, slots: int, deployments: dict[str, Deployment],
     draft = _Draft(slots)
     _fill(draft, singles, groups)
 
-    upgrades = [Upgrade(deployment_id, *package, version)
+    upgrades = [Upgrade(deployment_id, package, version)
                 for (deployment_id, package), version in draft.single.items()]
-    upgrades += [Upgrade(deployment_id, *alike.package,
+    upgrades += [Upgrade(deployment_id, alike.package,
                          packages[alike.package].targets[alike.target])
                  for alike in groups if alike.target >= 0 for deployment_id in alike.members]
     upgrades += _ride_along(deployments, patchable, held, packages, draft)
@@ -461,5 +455,5 @@ def _ride_along(deployments: dict[str, Deployment], patchable: set[str], held: d
         for package, running in sorted(deployments[deployment_id].packages.items()):
             versions = clean.get(package)
             if versions and versions[-1] > running and (deployment_id, package) not in held:
-                found.append(Upgrade(deployment_id, *package, versions[-1]))
+                found.append(Upgrade(deployment_id, package, versions[-1]))
     return found

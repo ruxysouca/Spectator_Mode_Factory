@@ -20,12 +20,12 @@ def advisory(pk, *ranges, severity=75, likelihood=0, exploited_day=None):
     return Advisory(pk, tuple(ranges), severity, likelihood, exploited_day)
 
 
-def deployment(packages, criticality=3, windows=DAILY, freezes=()):
-    return Deployment(criticality, windows, packages, freezes)
+def deployment(packages, criticality=3, windows=DAILY):
+    return Deployment(criticality, windows, packages)
 
 
 def up(deployment_id, pk, version):
-    return Upgrade(deployment_id, *pk, version)
+    return Upgrade(deployment_id, pk, version)
 
 
 def inside(version, ranges):
@@ -36,7 +36,7 @@ def inside(version, ranges):
 def open_exposures(deployments, advisories, due=30):
     return {(d, a): due
             for d, dep in deployments.items() for a, adv in advisories.items()
-            if adv.pkg in dep.packages and inside(dep.packages[adv.pkg], adv.ranges)}
+            if adv.package in dep.packages and inside(dep.packages[adv.package], adv.ranges)}
 
 
 def run(deployments, releases, advisories, *, day=0, slots=10, fix_by=None):
@@ -46,18 +46,13 @@ def run(deployments, releases, advisories, *, day=0, slots=10, fix_by=None):
 
 
 def by_deployment(upgrades):
-    return sorted(upgrades, key=lambda u: (u.deployment_id, u.ecosystem, u.package))
-
-
-def eligible(dep, day):
-    return day % 7 in dep.windows and not any(a <= day <= b for a, b in dep.freezes)
+    return sorted(upgrades, key=lambda u: (u.deployment_id, u.package))
 
 
 def slots_taken(upgrades):
     """One for each plain upgrade, one for each release of another ecosystem (stage 2)."""
-    plain = sum(u.ecosystem == "plain" for u in upgrades)
-    return plain + len({(u.ecosystem, u.package, u.version)
-                        for u in upgrades if u.ecosystem != "plain"})
+    plain = sum(u.package[0] == "plain" for u in upgrades)
+    return plain + len({(u.package, u.version) for u in upgrades if u.package[0] != "plain"})
 
 
 class Targets(unittest.TestCase):
@@ -127,7 +122,7 @@ class Slots(unittest.TestCase):
         advisories = {"A1": advisory(WREN, (None, V2), severity=50),
                       "A2": advisory(ZLIB, (None, V2), severity=90)}
         got = run(deployments, {WREN: (V1, V2), ZLIB: (V1, V2)}, advisories, slots=1)
-        self.assertEqual({u.ecosystem for u in got}, {"wren"})
+        self.assertEqual({u.package for u in got}, {WREN})
         self.assertEqual(len(got), 5)
 
     def test_a_much_heavier_single_upgrade_beats_a_thin_shared_one(self):
@@ -193,10 +188,9 @@ class RideAlong(unittest.TestCase):
         got = run(deployments, self.releases, advisories)
         self.assertEqual(got, [up("d1", WREN, V2)])
 
-    def test_not_outside_its_window_or_while_frozen_or_backwards(self):
+    def test_not_outside_its_window_or_backwards(self):
         deployments = {"d1": deployment({WREN: V1}),
                        "d2": deployment({WREN: V2}, windows=(3,)),
-                       "d3": deployment({WREN: V2}, freezes=((0, 0),)),
                        "d4": deployment({WREN: V4})}
         got = run(deployments, self.releases, self.advisories)
         self.assertEqual(got, [up("d1", WREN, V3)])
@@ -216,12 +210,6 @@ class RuleThree(unittest.TestCase):
         for day, expected in ((0, ["d1"]), (7, ["d1"]), (3, ["d2"]), (4, [])):
             got = run(deployments, self.releases, self.advisories, day=day)
             self.assertEqual([u.deployment_id for u in got], expected, day)
-
-    def test_frozen_days_include_both_ends(self):
-        deployments = {"d1": deployment({ZLIB: V1}, freezes=((3, 5), (9, 9)))}
-        for day in range(12):
-            got = run(deployments, self.releases, self.advisories, day=day)
-            self.assertEqual(not got, day in (3, 4, 5, 9), day)
 
     def test_no_slots_means_no_upgrades(self):
         self.assertEqual(run({"d1": deployment({ZLIB: V1})}, self.releases, self.advisories,
@@ -297,16 +285,11 @@ class RandomFleets(unittest.TestCase):
         day, slots = rng.randint(0, 30), rng.randint(0, 8)
         deployments = {}
         for number in range(rng.randint(1, 10)):
-            freezes = []
-            if rng.random() < 0.2:
-                start = day + rng.randint(-3, 2)
-                freezes.append((start, start + rng.randint(0, 3)))
             # A running version may itself have been yanked, so it need not be among the releases.
             deployments[f"d{number}"] = deployment(
                 {pk: rng.choice(versions) for pk in names if rng.random() < 0.6},
                 criticality=rng.randint(1, 5),
-                windows=tuple(sorted(rng.sample(range(7), rng.randint(1, 7)))),
-                freezes=tuple(freezes))
+                windows=tuple(sorted(rng.sample(range(7), rng.randint(1, 7)))))
         fix_by = {key: rng.randint(0, 60) for key in open_exposures(deployments, advisories)}
         given = copy.deepcopy((deployments, releases, advisories, fix_by))
 
@@ -314,20 +297,20 @@ class RandomFleets(unittest.TestCase):
 
         self.assertEqual((deployments, releases, advisories, fix_by), given)
         self.assertLessEqual(slots_taken(got), slots)
-        pairs = [(u.deployment_id, (u.ecosystem, u.package)) for u in got]
+        pairs = [(u.deployment_id, u.package) for u in got]
         self.assertEqual(len(pairs), len(set(pairs)))
         for upgrade, (deployment_id, pk) in zip(got, pairs):
             dep = deployments[deployment_id]
-            self.assertTrue(eligible(dep, day))
+            self.assertIn(day % 7, dep.windows)
             self.assertIn(upgrade.version, releases[pk])
             self.assertGreater(upgrade.version, dep.packages[pk])
         if slots_taken(got) < slots:
             for deployment_id, advisory_id in fix_by:
                 dep, adv = deployments[deployment_id], advisories[advisory_id]
-                if not eligible(dep, day) or (deployment_id, adv.pkg) in pairs:
+                if day % 7 not in dep.windows or (deployment_id, adv.package) in pairs:
                     continue
-                self.assertFalse([v for v in releases.get(adv.pkg, ())
-                                  if v > dep.packages[adv.pkg] and not inside(v, adv.ranges)])
+                self.assertFalse([v for v in releases.get(adv.package, ())
+                                  if v > dep.packages[adv.package] and not inside(v, adv.ranges)])
 
 
 class Ranking(unittest.TestCase):
@@ -376,9 +359,6 @@ class Ranking(unittest.TestCase):
         backward = plan(0, 5, backwards(deployments), backwards(releases),
                         backwards(advisories), backwards(fix_by))
         self.assertEqual(forward, backward)
-
-    def test_declares_the_interface_the_service_checks(self):
-        self.assertEqual(planner.INTERFACE, 2)
 
 
 if __name__ == "__main__":
