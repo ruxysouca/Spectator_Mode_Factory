@@ -9,7 +9,7 @@ must be optimised, behind an interface agreed with the rest of the team.
 
 ## What I own
 - The component's source, its tests and the tool that measures it.
-- Nothing else. Shared files, other builders' modules, merges, releases and independent
+- Nothing else. Shared files, other builders' modules, merges, sign-off and independent
   verification belong to other seats.
 
 ## How I take work
