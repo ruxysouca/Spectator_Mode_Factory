@@ -12,6 +12,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from service import Service
 
 MAX_BODY = 256 * 1024 * 1024
+DASHBOARD_CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; "
+                 "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+                 "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
 class Server(ThreadingHTTPServer):
@@ -77,7 +80,13 @@ def make_handler(service: Service):
                 self.command, self.path, self.headers.get("Authorization"),
                 header_text(self.headers.get("Idempotency-Key")), raw)
             self.send_response(status)
-            if status != 204:
+            if status == 200 and self.path.partition("?")[0] == "/dashboard":
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                # the page is self-contained: refuse to load anything from another host
+                self.send_header("Content-Security-Policy", DASHBOARD_CSP)
+                self.send_header("X-Content-Type-Options", "nosniff")
+            elif status != 204:
                 self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
