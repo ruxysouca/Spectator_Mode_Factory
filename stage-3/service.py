@@ -45,8 +45,8 @@ FILL_SECONDS = 0.04                      # how long filling the slots of an unpr
 REQUEST_SECONDS = 0.45                   # a request's whole budget: past it a fill gets MIN_FILL only
 MIN_FILL_SECONDS = 0.02
 QUEUED_FILL_SECONDS = 0.008              # the fill of a request that waited its budget out in the queue
-GIVE_UP_FILL_SECONDS = 0.05              # the fill of a plan whose rule 4 proof was given up
-PROOF_UNTIL = 0.90                      # the longest a request goes on proving rule 4 past its budget
+GIVE_UP_FILL_SECONDS = 0.08              # the fill of a plan whose rule 4 proof was given up
+PROOF_UNTIL = 0.75                      # the longest a request goes on proving rule 4 (seconds after it arrived)
 
 
 class HttpError(Exception):
