@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+node_modules/
+data/
+*.sqlite3
+*.db
+*.log
+.coord/
+.band/
+.idea/
+.vscode/
