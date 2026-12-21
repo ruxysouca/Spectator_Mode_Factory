@@ -119,6 +119,13 @@ def main():
                  lambda w=when, i=i: call("GET", f"/deployments/d{i:03}?as_of={w}", None, OPS)[1],
                  lambda w=when, i=i: call("GET", f"/exposures?as_of={w}&limit=500", None, f"tok-t{i % 20}")[1]]
     burst("250 GET as_of reads (50 days)", past)
+    eco = []
+    for i in range(50):
+        when = 1 + i % 6
+        eco += [lambda w=when: call("GET", f"/exposures?as_of={w}&ecosystem=wren", None, OPS)[1],
+                lambda w=when: call("GET", f"/exposures?as_of={w}&ecosystem=plain&limit=500", None, OPS)[1],
+                lambda: call("GET", "/exposures?ecosystem=wren", None, OPS)[1]]
+    burst("150 GET exposures by ecosystem", eco)
     plans = [lambda d=d: call("POST", "/plans", {"day": d, "slots": 1000}, OPS, f"p{d}-{time.time_ns()}")[1]
              for d in range(200, 250)]
     burst("50x POST /plans (distinct days)", plans)

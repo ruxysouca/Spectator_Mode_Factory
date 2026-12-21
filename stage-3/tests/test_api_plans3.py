@@ -202,7 +202,7 @@ class Plans(unittest.TestCase):
         self.bundle_world()
         shared = self.svc._shared(0.0)                    # expired
         self.assertTrue(shared.expired())
-        self.assertIsNone(self.svc._can_add(0, 3, {}, set(), shared))
+        self.assertEqual(self.svc._witness(0, 3, {}, set(), shared), ("unknown", None))
         self.assertIsNone(self.svc._verify_plan(0, 3, [], shared))
         # given time, the same question has a witness (so the empty plan is wrong)
         self.assertIs(self.svc._verify_plan(0, 3, [], self.svc._shared(None)), False)
@@ -221,6 +221,43 @@ class Plans(unittest.TestCase):
         self.assertEqual((len(made), err), (3, ""))
         self.assertIsInstance(seen[0], service_mod.Shared)
         self.assertGreaterEqual(seen[0].misses, 1)
+
+    def test_a_queued_request_fills_every_slot_cheaply_or_searches_on(self):
+        self.bundle_world()
+        self.release("other", "1.0.0")
+        self.release("other", "2.0.0")
+        self.scan("d1", other="1.0.0")
+        asked = []
+        service_mod._planner = self.planner(lambda *a: asked.append(1) or [])
+        self.svc.arrived = service_mod.time.monotonic() - 5.0        # it queued for 5 s
+        try:
+            # one slot: the short fill takes it (rule 4 holds for a full plan), nothing is searched
+            made = self.svc._make_plan(0, 1)
+            self.assertEqual((asked, made), ([], [("d1", pk("other"), key("2.0.0"))]))
+            # three slots: the fill cannot reach them, so the search runs and finds the set that
+            # closes the exposure; an underfilled answer would break rule 4
+            made = self.svc._make_plan(0, 3)
+        finally:
+            self.svc.arrived = None
+        self.assertEqual(len(asked), 1)
+        self.assertEqual({(p, k) for _, p, k in made},
+                         {(pk("libz"), key("1.1.0")), (pk("api"), key("2.0.0")), (pk("worker"), key("2.0.0"))})
+        self.assertEqual(self.svc.arrived, None)
+
+    def test_a_timeout_never_leaves_a_joint_set_unused(self):
+        self.bundle_world()
+        service_mod._planner = self.planner(lambda *a: [])
+        saved = service_mod.PLAN_SECONDS
+        service_mod.PLAN_SECONDS = -1.0                  # every proof starts past its deadline
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                made = self.svc._make_plan(0, 3)
+                nothing = self.svc._make_plan(0, 2)      # two slots: no set fits, empty is right
+        finally:
+            service_mod.PLAN_SECONDS = saved
+        self.assertEqual({(p, k) for _, p, k in made},
+                         {(pk("libz"), key("1.1.0")), (pk("api"), key("2.0.0")), (pk("worker"), key("2.0.0"))})
+        self.assertEqual(nothing, [])
 
     def test_shared_free_targets_cost_nothing_at_capacity(self):
         self.bundle_world()
@@ -248,6 +285,18 @@ class Baseline(unittest.TestCase):
                             {("d", "A"): 90, ("d", "B"): 90}, requires)
         self.assertEqual({(u.package, u.version) for u in out},
                          {(pk("a"), key("2.0.0")), (pk("b"), key("2.0.0"))})
+
+    def test_an_expired_deadline_stops_the_walk_with_what_is_valid_so_far(self):
+        import deps
+        releases = deps.Shared({pk("a"): (key("1.0.0"), key("2.0.0"))}, {}, deadline=0.0)   # long past
+        deployments = {f"d{i:03}": baseline.Deployment(3, (0,), {pk("a"): key("1.0.0")}) for i in range(200)}
+        advisories = {"A": baseline.Advisory(pk("a"), ((None, key("2.0.0")),), 50, 0, None)}
+        fix_by = {(d, "A"): 90 for d in deployments}
+        out = baseline.plan(0, 500, deployments, releases, advisories, fix_by, releases.requires)
+        self.assertLess(len(out), 200)
+        self.assertTrue(all((u.package, u.version) == (pk("a"), key("2.0.0")) for u in out))
+        full = baseline.plan(0, 500, deployments, dict(releases), advisories, fix_by, {})
+        self.assertEqual(len(full), 200)
 
     def test_no_frozen_or_other_day_deployments_and_nothing_without_a_window(self):
         running = {pk("a"): key("1.0.0")}

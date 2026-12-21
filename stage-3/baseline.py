@@ -113,14 +113,29 @@ def plan(day, slots, deployments, releases, advisories, fix_by, requires) -> lis
             order.append(Upgrade(dep_id, pk, key))
         revision[dep_id] = revision.get(dep_id, 0) + 1
 
-    def closers(dep_id, adv, pk):
-        running = deployments[dep_id].packages[pk]
-        keys = releases.get(pk, ())
-        return [k for k in keys[bisect.bisect_right(keys, running):] if not _inside(k, adv.ranges)]
+    closing: dict[tuple, list] = {}       # (advisory, running version) -> the releases that close it
+    allowed: dict[str, tuple] = {}        # deployment -> (its revision, {(package, key): rule 3 allows})
 
-    while True:
+    def closers(dep_id, adv_id, pk):
+        running = deployments[dep_id].packages[pk]
+        found = closing.get((adv_id, running))
+        if found is None:
+            keys = releases.get(pk, ())
+            ranges = advisories[adv_id].ranges
+            found = closing[(adv_id, running)] = [
+                k for k in keys[bisect.bisect_right(keys, running):] if not _inside(k, ranges)]
+        return found
+
+    def late() -> bool:
+        return cutoff is not None and time.monotonic() > cutoff
+
+    out_of_time = False
+    while not out_of_time:
         added = False
-        for _, dep_id, adv_id in ranked:
+        for count, (_, dep_id, adv_id) in enumerate(ranked):
+            if count & 31 == 31 and late():     # what the plan holds is valid: stop here
+                out_of_time = True
+                break
             pk = advisories[adv_id].package
             mine = chosen.get(dep_id)
             if mine is not None and pk in mine:
@@ -129,13 +144,23 @@ def plan(day, slots, deployments, releases, advisories, fix_by, requires) -> lis
             if refused.get((dep_id, adv_id)) == state:   # nothing it depends on has changed
                 continue
             check = context(dep_id)
-            for key in closers(dep_id, advisories[adv_id], pk):
-                if used + cost(pk, key) <= slots and check.valid({**(mine or {}), pk: key}):
+            for key in closers(dep_id, adv_id, pk):
+                if used + cost(pk, key) > slots:
+                    continue
+                known = allowed.get(dep_id)
+                if known is None or known[0] != state[0]:
+                    known = allowed[dep_id] = (state[0], {})
+                ok = known[1].get((pk, key))
+                if ok is None:
+                    ok = known[1][(pk, key)] = check.valid({**(mine or {}), pk: key})
+                if ok:
                     add(dep_id, {pk: key})
                     added = True
                     break
             else:
                 refused[(dep_id, adv_id)] = state
+        if out_of_time:
+            break
         if added:
             continue
         found = None
@@ -148,7 +173,7 @@ def plan(day, slots, deployments, releases, advisories, fix_by, requires) -> lis
             mine = chosen.get(dep_id) or {}
             if pk in mine:
                 continue
-            targets = tuple(closers(dep_id, advisories[adv_id], pk))
+            targets = tuple(closers(dep_id, adv_id, pk))
             if not targets or (dep_id, pk, targets) in failed:
                 continue
             try:

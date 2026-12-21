@@ -163,6 +163,7 @@ class State:
         # exposure may open again as a new one), and the summary at the end of each day the
         # service moved past (see `_advance`).
         self.past: dict[str, dict] = {}
+        self.ever: dict[str, dict] = {}               # ecosystem -> deployment -> advisories it was ever exposed to
         self.snap_days: list[int] = []
         self.snaps: list[tuple] = []
         self.floor = 0                                # earliest day `as_of` may name
@@ -192,6 +193,7 @@ class State:
         self.fix_by[key] = fix_by
         self.dep_exp.setdefault(dep_id, {})[adv.advisory_id] = exposure
         self.adv_exp.setdefault(adv.advisory_id, set()).add(dep_id)
+        self.ever.setdefault(adv.ecosystem, {}).setdefault(dep_id, set()).add(adv.advisory_id)
         self.dep_units[dep_id][1 if late else 0] += self._unit(adv)
         if late:
             self.n_overdue += 1
@@ -500,17 +502,36 @@ class State:
             order = self.dep_order
         start = bisect.bisect_left(order, after[0]) if after is not None else 0
         past = as_of is not None and as_of < self.hw
+        mine = None                # with an ecosystem: deployment -> advisories of it, ever
+        if ecosystem is not None:
+            mine = self.ever.get(ecosystem)
+            if not mine:
+                return [], False
         rows = []
         for i in range(start, len(order)):
             dep_id = order[i]
             held = self.dep_exp.get(dep_id)
+            if mine is not None:
+                ever = mine.get(dep_id)
+                if not ever:
+                    continue
+                if past:
+                    ids = ever
+                else:
+                    ids = [a for a in ever if held and a in held]
+            elif past:
+                ids = {*(held or ()), *self.past.get(dep_id, ())}
+            else:
+                ids = None
             if past:
                 found = {}
-                for advisory_id in {*(held or ()), *self.past.get(dep_id, ())}:
+                for advisory_id in ids:
                     exposure = self._open_at(dep_id, advisory_id, as_of)
                     if exposure is not None:
                         found[advisory_id] = exposure
                 held = found
+            elif ids is not None:
+                held = {a: held[a] for a in ids}
             if not held:
                 continue
             advisory_ids = sorted(held)

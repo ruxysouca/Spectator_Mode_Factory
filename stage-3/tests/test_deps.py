@@ -221,6 +221,24 @@ class BundleMemo(unittest.TestCase):
         self.assertEqual(got, {p("libz"): v(1, 1), p("api"): v(2), p("worker"): v(2)})
         self.assertIsNone(self.find(0, paid=()))
 
+    def test_any_set_answers_and_the_smallest_set_share_what_they_may(self):
+        # a proven none answers both kinds of question
+        self.assertIsNone(self.find(2, any_set=True))
+        hits = self.shared.hits
+        self.assertIsNone(self.find(2))
+        self.assertEqual(self.shared.hits, hits + 1)
+        # a set found for "any" is no answer to "the smallest", whose answer then is stored
+        shared = deps.Shared(self.shared, self.requires)
+        self.shared = shared
+        anyone = self.find(3, any_set=True)
+        self.assertTrue(deps.valid(self.running, anyone, self.requires))
+        self.assertEqual(shared.hits, 0)
+        smallest = self.find(3)
+        self.assertEqual(len(smallest), 3)
+        self.assertEqual(shared.hits, 0)
+        self.assertEqual(self.find(3, any_set=True), smallest)      # a smallest set serves "any"
+        self.assertEqual(shared.hits, 1)
+
     def test_a_search_that_stopped_is_not_remembered(self):
         with self.assertRaises(deps.SearchLimit):
             self.find(3, limit=0)
@@ -278,6 +296,40 @@ class BundleMemo(unittest.TestCase):
                     (running, chosen, package, targets, paid, remaining))
             shared_worlds += shared.hits > 0
         self.assertGreater(shared_worlds, 20)
+
+
+class AnySetAgainstTheSmallest(unittest.TestCase):
+    """`any_set` with a shared memo (and the upgrades it learns can never be part of a valid set)
+    finds a set exactly when the smallest-set search does, on random worlds, many questions per
+    deployment in the order the service asks them."""
+
+    def test_random_worlds(self):
+        rng = random.Random(21)
+        helper = BundleAgainstEnumeration()
+        checked = learned = 0
+        for _ in range(250):
+            running, releases, requires, names = helper.world(rng)
+            newer = {n: [x for x in releases[n] if x > running[n]] for n in names}
+            candidates = [n for n in names if newer[n]]
+            if not candidates:
+                continue
+            shared = deps.Shared(releases, requires)
+            paid = {(n, newer[n][0]) for n in names if newer[n] and n[0] == "wren" and rng.random() < 0.3}
+            for remaining in (rng.randint(0, 4),) * 3 + (rng.randint(0, 6),):
+                for package in sorted(candidates, key=lambda n: names.index(n), reverse=True):
+                    targets = tuple(newer[package])
+                    want = deps.bundle(running, {}, package, targets, releases, requires, paid, remaining)
+                    got = deps.bundle(running, {}, package, targets, shared, requires, paid, remaining,
+                                      any_set=True)
+                    self.assertEqual(got is None, want is None, (running, package, targets, paid, remaining))
+                    if got is not None:
+                        self.assertTrue(deps.valid(running, got, requires))
+                        self.assertLessEqual(BundleAgainstEnumeration.cost(got, paid), remaining)
+                        self.assertIn(package, got)
+                    checked += 1
+            learned += sum(len(v) for d in shared.dead.values() for v in d.values())
+        self.assertGreater(checked, 300)
+        self.assertGreater(learned, 20)
 
 
 class BundleAgainstEnumeration(unittest.TestCase):

@@ -284,6 +284,39 @@ class Past(Wren):
         self.assertEqual(self.at(12)[0]["opened_day"], 12)
 
 
+class EcosystemFilter(Wren):
+    """Exposures of two ecosystems opening and closing over two weeks."""
+
+    def test_an_ecosystem_filter_selects_the_same_rows_in_every_view(self):
+        for version in ("1.0.0", "1.1.0"):
+            self.release("libz", version)
+            self.post(FEED, "/releases", {"package": "tool", "version": version, "day": 0})
+        self.assertEqual(self.post(FEED, "/advisories", adv("A1", "libz", "1.1.0", day=1))[0], 201)
+        self.assertEqual(self.post(FEED, "/advisories", {
+            "advisory_id": "P1", "package": "tool", "ranges": [{"introduced": None, "fixed": "1.1.0"}],
+            "severity": 70, "likelihood": 100, "day": 2})[0], 201)
+        self.scan("d1", day=3, libz="1.0.0")
+        for dep, day in (("d2", 4), ("d3", 5)):
+            self.assertEqual(self.post(SCANNER, f"/deployments/{dep}/scans", {"day": day, "packages": [
+                {"package": "tool", "version": "1.0.0"}]})[0], 200)
+        self.assertEqual(self.post(SCANNER, "/deployments/d2/scans", {"day": 8, "packages": [
+            {"package": "tool", "version": "1.1.0"}]})[0], 200)              # closes P1 on d2
+        self.scan("d1", day=10, libz="1.1.0")                                # closes A1 on d1
+        for day in range(0, 11):
+            everything = self.exposures(f"?as_of={day}&limit=500")
+            for eco in ("wren", "plain", "crane"):
+                want = [r for r in everything if r["ecosystem"] == eco]
+                self.assertEqual(self.exposures(f"?as_of={day}&limit=500&ecosystem={eco}"), want, (day, eco))
+        self.assertEqual(len(self.exposures("?as_of=6&limit=500&ecosystem=plain")), 2)
+        self.assertEqual(len(self.exposures("?as_of=9&limit=500&ecosystem=plain")), 1)
+        live = self.exposures("?limit=500")
+        self.assertEqual({r["ecosystem"] for r in live}, {"plain"})
+        self.assertEqual(self.exposures("?ecosystem=plain&limit=500"), live)
+        self.assertEqual(self.exposures("?ecosystem=wren"), [])
+        self.assertEqual(self.exposures("?ecosystem=crane"), [])
+        self.assertEqual(len(self.exposures("?ecosystem=plain&limit=1")), 1)
+
+
 class PastIsWhatWasTold(unittest.TestCase):
     """A random quarter played in process; the service's reads of every past day are the
     reads it gave at the end of that day."""
