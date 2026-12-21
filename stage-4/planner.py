@@ -40,7 +40,9 @@ Value of moving a deployment's package to a target release:
   (a release can lie inside another advisory's range);
 * a positive gain is scaled by the share of the pair's weight it settles, because whatever
   stays open will need a second slot later;
-* and raised for a deployment whose next window is far off, since waiting costs more there.
+* and raised for a deployment whose next window is far off, since waiting costs more there;
+* lowered for a deployment in `releases.unreported`: its team has not carried out the upgrades
+  last planned for it, so a slot spent there is likely wasted (see UNREPORTED_WEIGHT).
 
 Upgrades worth nothing or less are taken only to fill a slot (rule 4).
 """
@@ -95,6 +97,9 @@ HORIZON = 10                # days of future weight that count
 DISCOUNT = 0.8              # per day ahead
 EXPLOIT_DELAY = 10.0        # days; mean wait assumed before a likely exploitation shows
 WAIT_POWER = 0.2            # how much a far-off next window raises a candidate
+# `releases.unreported`, when the service sets it: the deployments whose last planned upgrades
+# (within a week) are all still not reported. Ranking only; rules 3 and 4 do not look at it.
+UNREPORTED_WEIGHT = 0.3
 
 # Bound on one plan's work, so it answers in time on any input within spec §2. A unit is one
 # (held advisory, range) pair weighed, or one release scored for a pair; the largest simulated
@@ -1134,7 +1139,9 @@ def plan(day: int, slots: int, deployments: dict[str, Deployment],
     packages = {package: _Package(releases.get(package, ()), members[package], forecast,
                                   edges.get(package, frozenset()), needs.get(package, {}))
                 for package in sorted(wanted)}
+    unreported = getattr(releases, "unreported", ())
     factors = {deployment_id: _wait(day, deployments[deployment_id].windows) ** WAIT_POWER
+               * (UNREPORTED_WEIGHT if deployment_id in unreported else 1.0)
                for deployment_id in patchable}
 
     tied: dict[str, set] = {}

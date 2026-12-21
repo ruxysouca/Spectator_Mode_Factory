@@ -246,6 +246,28 @@ class Accepted(unittest.TestCase):
         self.assertEqual(got, [])
 
 
+class Unreported(unittest.TestCase):
+    """A team that has not carried out what was last planned for a deployment ranks lower."""
+
+    class Releases(dict):
+        unreported = frozenset({"d1"})
+
+    deployments = {"d1": deployment({ZLIB: V1}, criticality=5),
+                   "d2": deployment({ZLIB: V1}, criticality=2)}
+    advisories = {"A1": advisory(ZLIB, (None, V2))}
+
+    def test_gives_its_slot_to_another(self):
+        releases = {ZLIB: (V1, V2)}
+        self.assertEqual(run(self.deployments, releases, self.advisories, slots=1),
+                         [up("d1", ZLIB, V2)])
+        self.assertEqual(run(self.deployments, self.Releases(releases), self.advisories, slots=1),
+                         [up("d2", ZLIB, V2)])
+
+    def test_still_takes_a_slot_that_would_stay_free(self):
+        got = run(self.deployments, self.Releases({ZLIB: (V1, V2)}), self.advisories, slots=2)
+        self.assertEqual(by_deployment(got), [up("d1", ZLIB, V2), up("d2", ZLIB, V2)])
+
+
 class RideAlong(unittest.TestCase):
     releases = {WREN: (V1, V2, V3)}
     advisories = {"A1": advisory(WREN, (None, V2))}

@@ -23,6 +23,7 @@ from concurrent.futures import ProcessPoolExecutor
 from planner import PLAIN, Advisory, Deployment, Upgrade, plan
 
 ECOSYSTEMS = (PLAIN, "wren", "heron", "crane")
+UNREPORTED_DAYS = 7             # how long an unreported plan counts against a deployment
 
 
 def _inside(version, ranges) -> bool:
@@ -138,6 +139,11 @@ def starting_policy(day, slots, deployments, releases, advisories, fix_by, requi
                     for package, version in moves.items()]
 
 
+class Releases(dict):
+    """The releases as the service hands them to the planner, with what it knows besides."""
+    unreported: set = set()
+
+
 class StandIn:
     """Just enough of the service, in memory, for the simulator to play a quarter."""
 
@@ -152,6 +158,7 @@ class StandIn:
                                                  "packages": {}, "scanned": 0}
                             for d in body["deployments"]}
         self.releases, self.text, self.advisories = {}, {}, {}
+        self.asked = {}                 # deployment -> (day, upgrades) of its last plan
         self.requires, self.yanked, self.frozen = {}, set(), {}
 
     def _ranges(self, ecosystem, ranges):
@@ -227,18 +234,30 @@ class StandIn:
         fix_by = {(row["deployment_id"], row["advisory_id"]): row["fix_by"]
                   for row in self.world.rows_at(day)
                   if row["deployment_id"] in working and row["accepted_until"] is None}
+        unreported = set()
+        for deployment_id, (when, moves) in self.asked.items():
+            running = self.deployments[deployment_id]["packages"]
+            if day - when <= UNREPORTED_DAYS and all(
+                    p in running and running[p] < v for p, v in moves):
+                unreported.add(deployment_id)
+        releases = Releases({p: tuple(v for v in versions if (p, v) not in self.yanked)
+                             for p, versions in self.releases.items()})
+        releases.unreported = unreported
         inputs = (
             day, slots,
             {d: Deployment(row["criticality"], row["windows"], row["packages"])
              for d, row in self.deployments.items() if d in working},
-            {p: tuple(v for v in versions if (p, v) not in self.yanked)
-             for p, versions in self.releases.items()},
+            releases,
             self.advisories,
             fix_by,
             self.requires)
         started = time.perf_counter()
         upgrades = self.policy(*inputs)
         self.slowest_plan = max(self.slowest_plan, time.perf_counter() - started)
+        planned: dict = {}
+        for u in upgrades:
+            planned.setdefault(u.deployment_id, []).append((u.package, u.version))
+        self.asked.update({d: (day, moves) for d, moves in planned.items()})
         return {"day": day, "slots": slots, "upgrades": [
             {"deployment_id": u.deployment_id, "ecosystem": u.package[0],
              "package": u.package[1], "version": self.text[u.package, u.version]}
