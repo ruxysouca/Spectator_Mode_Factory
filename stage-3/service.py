@@ -7,13 +7,16 @@ idempotency record are committed in a single transaction before `handle` returns
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import sys
 import threading
+import time
 from urllib.parse import parse_qsl, unquote
 
 import baseline
+from deps import SearchLimit, bundle, valid
 from state import State
 from store import Store
 from vers import ECOSYSTEMS, VersionError, inside, is_id, is_name, parse
@@ -36,6 +39,24 @@ FORMAT = "exposure-state"
 FORMAT_VERSION = 3                       # versions 1 and 2 are the earlier stages' formats
 IMPORTABLE_VERSIONS = (1, 2, 3)
 MAX_REQUIRES = 10
+VERIFY_SECONDS = 0.3                     # how long a plan check looks for an upgrade left out
+
+
+class _Available:
+    """`releases` for deps.bundle: the ascending keys of a package that are not yanked."""
+
+    def __init__(self, state):
+        self.state, self.kept = state, {}
+
+    def get(self, pk, default=()):
+        found = self.kept.get(pk)
+        if found is None:
+            keys = self.state.rel_sorted.get(pk)
+            if keys is None:
+                return default
+            gone = self.state.yanked.get(pk)
+            found = self.kept[pk] = tuple(k for k in keys if k not in gone) if gone else tuple(keys)
+        return found
 
 
 class HttpError(Exception):
@@ -629,7 +650,7 @@ class Service:
         fix_by = state.fix_by          # read-only for the planner
         if len(deployments) < len(state.deps):
             fix_by = {pair: due for pair, due in fix_by.items() if pair[0] in deployments}
-        return deployments, releases, advisories, fix_by
+        return deployments, releases, advisories, fix_by, state.req
 
     def _run_planner(self, mod, day, slots):
         out = mod.plan(day, slots, *self._planner_inputs(mod, day))
@@ -655,11 +676,15 @@ class Service:
         print(f"[plan-fallback] {message}", file=sys.stderr, flush=True)
 
     def _verify_plan(self, day, slots, plan) -> bool:
-        """Rules 3 and 4 of §1, with slots counted as stage 2 says: an upgrade of a plain
-        package takes a slot of its own, and upgrades of one other package to one version
-        share a slot."""
+        """Rules 3 and 4 of §1 as stages 2 and 3 state them, checked on their own: slots are
+        counted as stage 2 says (an upgrade of a plain package takes a slot of its own,
+        upgrades of one other package to one version share one), and one deployment's
+        upgrades are carried out together, so every requirement of and on an upgraded
+        package must hold. A plan that takes fewer slots than it has must leave no set of
+        upgrades of one deployment, which rule 3 allows, that would close an exposure."""
         state = self.state
         seen, groups, cost = set(), set(), 0
+        chosen: dict[str, dict] = {}
         for dep_id, pk, key in plan:
             dep = state.deps.get(dep_id)
             if dep is None or day % 7 not in dep.windows or dep.frozen_on(day):
@@ -671,6 +696,7 @@ class Service:
             if (dep_id, pk) in seen:
                 return False
             seen.add((dep_id, pk))
+            chosen.setdefault(dep_id, {})[pk] = key
             if pk[0] == "plain":
                 cost += 1
             elif (pk, key) not in groups:
@@ -678,21 +704,60 @@ class Service:
                 cost += 1
         if cost > slots:
             return False
-        if cost < slots:
-            for (dep_id, adv_id), exposure in state.exp.items():
-                dep = state.deps[dep_id]
-                pk = (exposure.ecosystem, exposure.package)
-                if day % 7 not in dep.windows or dep.frozen_on(day) or (dep_id, pk) in seen:
+        if state.req:
+            for dep_id, changes in chosen.items():
+                if not valid(self._running(dep_id), changes, state.req):
+                    return False
+        return cost == slots or not self._can_add(day, slots - cost, chosen, groups)
+
+    def _running(self, dep_id) -> dict:
+        return {pk: value[1] for pk, value in self.state.deps[dep_id].pkgs.items()}
+
+    def _can_add(self, day, remaining, chosen, groups) -> bool:
+        """Whether some set of upgrades of one deployment, which rule 3 lets join the plan
+        together and which fits in `remaining` slots, would close an open exposure. Looks for
+        a witness for at most VERIFY_SECONDS: past that it reports none, since a search
+        that stops says nothing about what it did not reach."""
+        state = self.state
+        started = time.monotonic()
+        available = _Available(state)
+        for (dep_id, adv_id), exposure in state.exp.items():
+            dep = state.deps[dep_id]
+            pk = (exposure.ecosystem, exposure.package)
+            mine = chosen.get(dep_id)
+            if day % 7 not in dep.windows or dep.frozen_on(day) or (mine and pk in mine):
+                continue
+            ranges = state.advs[adv_id].ranges_t
+            keys = available.get(pk, ())
+            running = dep.pkgs[pk][1]
+            targets = tuple(k for k in keys[bisect.bisect_right(keys, running):]
+                            if not inside(k, ranges))
+            if not targets:
+                continue
+            if not state.req:
+                if pk[0] == "plain" or (pk, targets[0]) in groups or remaining >= 1:
+                    return True
+                continue
+            run = None
+            for key in targets:
+                price = 1 if pk[0] == "plain" or (pk, key) not in groups else 0
+                if price > remaining:
                     continue
-                running = dep.pkgs[pk][1]
-                ranges = state.advs[adv_id].ranges_t
-                gone = state.yanked.get(pk, ())
-                for candidate in reversed(state.rel_sorted[pk]):
-                    if candidate <= running:
-                        break
-                    if candidate not in gone and not inside(candidate, ranges):
-                        return False
-        return True
+                run = run or self._running(dep_id)
+                if valid(run, {**(mine or {}), pk: key}, state.req):
+                    return True
+            if time.monotonic() - started > VERIFY_SECONDS:
+                return False
+            try:
+                run = run or self._running(dep_id)
+                if bundle(run, mine or {}, pk, targets, available, state.req, groups, remaining,
+                          limit=500) is not None:
+                    return True
+            except SearchLimit:
+                pass
+            if time.monotonic() - started > VERIFY_SECONDS:
+                return False
+        return False
 
     # ---- test endpoints ----------------------------------------------------------------
 

@@ -149,13 +149,14 @@ class FallbackLogging(unittest.TestCase):
             seen["args"] = args
             return baseline.plan(*args)
         plan, err = self.plan_with(self.module(spy))
-        day, slots, deployments, releases, advisories, fix_by = seen["args"]
+        day, slots, deployments, releases, advisories, fix_by, requires = seen["args"]
         self.assertEqual((day, slots, err), (7, 5, ""))
         self.assertEqual(sorted(deployments), ["d1", "d2"])
         self.assertEqual(deployments["d1"].packages, {("plain", "libz"): (1, 0, 0)})
         self.assertEqual(releases[("plain", "libz")], ((1, 0, 0), (1, 2, 0)))
         self.assertEqual(advisories["A1"].package, ("plain", "libz"))
         self.assertEqual({pair[0] for pair in fix_by}, {"d1"})
+        self.assertEqual(requires, {})         # no release requires anything here
         self.assertEqual(plan, WANT)
 
 
