@@ -105,8 +105,8 @@ Plan latency (measured by the builders; rule 4 is never traded for speed):
   Otherwise a plan with fewer upgrades than slots has been proved complete, and a plan with
   all slots used needs no proof. On the QA pin shape with 36 or 1000 slots the proof is
   unsettled and the plan ends in this fill path (about 0.83 s).
-- Stage 4: a burst of 50 simultaneous distinct-day plans can take long in total; QA measured
-  up to 11.9 s on the dead-requirement shape, 13.9 s on pin and 2.6 s on chain. `docker stop`
+- Stage 4: 50 simultaneous distinct-day plans can take up to 17 s in total; QA measured, on
+  this version, dead 8.0 s, chain 8.1 s, pin 17.2 s, wide 7.4 s, loose 2.8 s. `docker stop`
   ends the process with exit code 137 (state is safe).
 - `known` reads with up to 50 distinct `as_of`/`known` pairs in flight: Alpha measured under
   0.4 s (QA to confirm). `POST /_test/import` on dense replay shapes takes about 6-8 s against
