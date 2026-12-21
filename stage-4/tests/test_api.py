@@ -144,7 +144,8 @@ class Contract(Base):
         self.assertEqual(got["exposures"], [{"deployment_id": "d1", "advisory_id": "A1",
                                               "ecosystem": "plain", "package": "libz",
                                               "version": "1.0.0", "via": ["libz"], "opened_day": 0,
-                                              "fix_by": 30, "exploited": False, "overdue": False}])
+                                              "fix_by": 30, "exploited": False, "overdue": False,
+                                              "accepted_until": None}])
         self.assertFalse(got["has_more"])
         self.assertEqual(self.get("tok-t2", "/exposures")[1]["exposures"], [])
         self.assertEqual(self.get(OPS, "/summary")[1]["risk"], 3 * 75)

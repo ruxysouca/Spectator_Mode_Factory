@@ -39,10 +39,12 @@ class Store:
         ).fetchall()
         return reset, events, idem
 
-    def load_floor(self) -> int:
-        """The earliest day reads of the past may name (set by an import of an older format)."""
-        row = self.db.execute("SELECT v FROM meta WHERE k='floor'").fetchone()
-        return int(row[0]) if row else 0
+    def load_floors(self) -> tuple:
+        """(as_of floor, scan floor, known floor): the earliest days reads of the past, scans
+        and `known` may name, set by an import of an older format."""
+        found = dict(self.db.execute(
+            "SELECT k, v FROM meta WHERE k IN ('floor', 'scan_floor', 'known_floor')"))
+        return tuple(int(found.get(k, 0)) for k in ("floor", "scan_floor", "known_floor"))
 
     def commit(self, event, record) -> None:
         """One transaction: an optional event and the idempotency record of the response."""
@@ -63,7 +65,7 @@ class Store:
                 pass
             raise
 
-    def replace_all(self, reset, events, idem, floor: int = 0) -> None:
+    def replace_all(self, reset, events, idem, floors: tuple = (0, 0, 0)) -> None:
         """Atomically replace everything (reset and import)."""
         db = self.db
         db.execute("BEGIN IMMEDIATE")
@@ -74,8 +76,9 @@ class Store:
             db.execute("DELETE FROM sqlite_sequence WHERE name IN ('events','idem')")
             db.execute("INSERT INTO meta (k, v) VALUES ('reset', ?)",
                        (json.dumps(reset, separators=(",", ":")),))
-            if floor:
-                db.execute("INSERT INTO meta (k, v) VALUES ('floor', ?)", (str(floor),))
+            for name, value in zip(("floor", "scan_floor", "known_floor"), floors):
+                if value:
+                    db.execute("INSERT INTO meta (k, v) VALUES (?, ?)", (name, str(value)))
             db.executemany("INSERT INTO events (body) VALUES (?)",
                            [(json.dumps(e, separators=(",", ":")),) for e in events])
             db.executemany("INSERT INTO idem (scope, key, path, bodyhash, status, response) "

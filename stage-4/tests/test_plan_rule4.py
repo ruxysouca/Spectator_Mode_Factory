@@ -44,7 +44,7 @@ class Rule4(unittest.TestCase):
         status, raw = self.svc.handle("POST", path, "Bearer " + token, f"k{self.n}", json.dumps(body).encode())
         self.assertIn(status, (200, 201), raw)
 
-    def world(self, rng):
+    def world(self, rng, extras=False):
         names = [f"p{i}" for i in range(rng.randint(2, 4))]
         for name in names:
             for m in range(rng.randint(1, 4)):
@@ -70,6 +70,14 @@ class Rule4(unittest.TestCase):
             self.call(SCANNER, f"/deployments/{dep}/scans", {"day": 0, "packages": [
                 {"ecosystem": "wren", "package": n, "version": self.svc.state.rel_text[("wren", n)][rng.choice(ks)]}
                 for n, ks in known.items()]})
+        if extras:      # stage 4: some exposures accepted (some only until day 0..3), some advisories withdrawn
+            for dep_id, adv_id in list(self.svc.state.exp):
+                if rng.random() < 0.4:
+                    self.call(OPS, "/acceptances", {"deployment_id": dep_id, "advisory_id": adv_id,
+                                                    "until": rng.randint(0, 3), "day": 0})
+            for adv_id in list(self.svc.state.advs):
+                if rng.random() < 0.2:
+                    self.call(FEED, f"/advisories/{adv_id}/withdrawal", {"day": 0})
 
     def rule4_holds(self, day, slots, plan) -> bool:
         """Brute force: no set of upgrades of one deployment that rule 3 allows to join the plan,
@@ -101,6 +109,8 @@ class Rule4(unittest.TestCase):
                 if not deps.valid(running, {**mine, **extra}, state.req):
                     continue
                 for adv_id in state.dep_exp.get(dep_id, ()):
+                    if state.accepted_on(dep_id, adv_id, day) is not None:
+                        continue                      # rule 4 does not count what is accepted
                     exp = state.exp[(dep_id, adv_id)]
                     pk = (exp.ecosystem, exp.package)
                     if pk in extra and not inside(extra[pk], state.advs[adv_id].ranges_t):
@@ -108,12 +118,17 @@ class Rule4(unittest.TestCase):
         return True
 
     def test_every_plan_is_valid_and_leaves_no_closing_set_unless_it_is_full(self):
-        rng = random.Random(3)
+        self.trials(random.Random(3), False)
+
+    def test_accepted_exposures_are_not_counted_and_withdrawn_advisories_are_not_planned(self):
+        self.trials(random.Random(4), True)
+
+    def trials(self, rng, extras):
         seen_underfull = 0
         for trial in range(60):
             self.tearDown()
             self.setUp()
-            self.world(rng)
+            self.world(rng, extras)
             slots = rng.randint(1, 5)
             for mode in ("idle", "queued", "late"):
                 for planner in ("empty", "baseline"):

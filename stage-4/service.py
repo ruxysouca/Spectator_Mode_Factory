@@ -8,6 +8,7 @@ idempotency record are committed in a single transaction before `handle` returns
 from __future__ import annotations
 
 import bisect
+import functools
 import hashlib
 import json
 import sys
@@ -35,9 +36,11 @@ except Exception:  # pylint: disable=broad-except
     _dashboard = None
 
 MAX_DAY = 2 ** 63 - 1
+_NONE = frozenset()
 FORMAT = "exposure-state"
-FORMAT_VERSION = 3                       # versions 1 and 2 are the earlier stages' formats
-IMPORTABLE_VERSIONS = (1, 2, 3)
+FORMAT_VERSION = 4                       # versions 1 to 3 are the earlier stages' formats
+IMPORTABLE_VERSIONS = (1, 2, 3, 4)
+LATE_DAYS = 14                           # how far behind the highest accepted day a scan may be
 MAX_REQUIRES = 10
 PLAN_SECONDS = 0.20                      # how long a plan request searches for proofs (rule 4)
 GRACE_SECONDS = 0.08                     # what the baseline may still search after the planner failed
@@ -47,6 +50,11 @@ MIN_FILL_SECONDS = 0.02
 QUEUED_FILL_SECONDS = 0.008              # the fill of a request that waited its budget out in the queue
 GIVE_UP_FILL_SECONDS = 0.08              # the fill of a plan whose rule 4 proof was given up
 PROOF_UNTIL = 0.75                      # the longest a request goes on proving rule 4 (seconds after it arrived)
+
+
+@functools.lru_cache(maxsize=65536)
+def _planned_key(ecosystem, text):
+    return parse(ecosystem, text)
 
 
 class HttpError(Exception):
@@ -221,8 +229,50 @@ def v_advisory(body):
 
 
 def v_exploited(body):
+    exact(body, ("day",), ("since",))
+    day = check_day(body["day"])
+    event = {"t": "exploited", "day": day}
+    if "since" in body:
+        since = body["since"]
+        if not is_int(since) or not 0 <= since <= day:
+            raise Invalid("since must be an integer from 0 to day")
+        event["since"] = since
+    return event
+
+
+def v_amendment(body, ecosystem):
+    exact(body, ("day",), ("ranges", "severity"))
+    if "ranges" not in body and "severity" not in body:
+        raise Invalid("an amendment needs ranges or severity")
+    event = {"t": "amendment", "day": check_day(body["day"])}
+    if "ranges" in body:
+        ranges = body["ranges"]
+        if not isinstance(ranges, list) or not 1 <= len(ranges) <= 10:
+            raise Invalid("ranges must hold 1 to 10 ranges")
+        event["ranges"] = [check_range(ecosystem, item) for item in ranges]
+    if "severity" in body:
+        severity = body["severity"]
+        if not is_int(severity) or not 0 <= severity <= 100:
+            raise Invalid("severity must be an integer from 0 to 100")
+        event["severity"] = severity
+    return event
+
+
+def v_withdrawal(body):
     exact(body, ("day",))
-    return {"t": "exploited", "day": check_day(body["day"])}
+    return {"t": "withdrawal", "day": check_day(body["day"])}
+
+
+def v_acceptance(body):
+    exact(body, ("deployment_id", "advisory_id", "until", "day"))
+    if not is_id(body["deployment_id"]) or not is_id(body["advisory_id"]):
+        raise Invalid("bad deployment_id or advisory_id")
+    day = check_day(body["day"])
+    until = check_day(body["until"])
+    if until < day:
+        raise Invalid("until must be a day not before day")
+    return {"t": "acceptance", "deployment_id": body["deployment_id"],
+            "advisory_id": body["advisory_id"], "until": until, "day": day}
 
 
 def v_scan(body):
@@ -310,6 +360,9 @@ ROUTES = {
     "advisory_create": ("POST", ("feed",)),
     "advisory_get": ("GET", ("ops",)),
     "exploited": ("POST", ("feed",)),
+    "amendment": ("POST", ("feed",)),
+    "withdrawal": ("POST", ("feed",)),
+    "acceptance": ("POST", ("team", "ops")),
     "deployment_get": ("GET", ("team", "ops")),
     "scan": ("POST", ("scanner",)),
     "change": ("POST", ("ops",)),
@@ -320,7 +373,12 @@ ROUTES = {
 }
 VALIDATORS = {"release": v_release, "yank": v_yank, "freeze": v_freeze,
               "advisory_create": v_advisory, "exploited": v_exploited,
+              "amendment": v_amendment, "withdrawal": v_withdrawal, "acceptance": v_acceptance,
               "scan": v_scan, "change": v_change, "token": v_token, "plan": v_plan}
+
+
+ADVISORY_POSTS = {"exploited": "exploited", "amendments": "amendment",
+                  "withdrawal": "withdrawal"}
 
 
 def match_route(segments):
@@ -329,13 +387,14 @@ def match_route(segments):
     if n == 1:
         return {"releases": "release", "yanks": "yank", "freezes": "freeze",
                 "advisories": "advisory_create", "exposures": "exposures",
-                "plans": "plan", "summary": "summary", "tokens": "token"}.get(segments[0]), None
+                "plans": "plan", "summary": "summary", "tokens": "token",
+                "acceptances": "acceptance"}.get(segments[0]), None
     if n == 2 and segments[0] == "advisories":
         return "advisory_get", segments[1]
     if n == 2 and segments[0] == "deployments":
         return "deployment_get", segments[1]
-    if n == 3 and segments[0] == "advisories" and segments[2] == "exploited":
-        return "exploited", segments[1]
+    if n == 3 and segments[0] == "advisories" and segments[2] in ADVISORY_POSTS:
+        return ADVISORY_POSTS[segments[2]], segments[1]
     if n == 3 and segments[0] == "deployments" and segments[2] in ("scans", "changes"):
         return ("scan" if segments[2] == "scans" else "change"), segments[1]
     return None, None
@@ -367,6 +426,7 @@ class Service:
     def __init__(self, data_dir: str):
         self.lock = threading.RLock()
         self.arrived = None                 # when the request being handled came in (monotonic)
+        self._accepted_cache = None
         self.store = Store(data_dir)
         self.state: State | None = None
         self.idem: dict[tuple, tuple] = {}
@@ -381,7 +441,7 @@ class Service:
             state = State(reset)
             for event in events:
                 state.apply(event)
-            state.floor = self.store.load_floor()
+            state.floor, state.scan_floor, state.known_floor = self.store.load_floors()
             self.state = state
         self.idem = {(s, k): (p, h, st, r) for s, k, p, h, st, r in idem}
 
@@ -446,7 +506,7 @@ class Service:
             dep = self.state.deps.get(path_id)
             if dep is None or (caller[0] == "team" and dep.team_id != caller[1]):
                 raise refuse(404, "not_found", "no such deployment")
-        elif route in ("advisory_get", "exploited"):
+        elif route in ("advisory_get", "exploited", "amendment", "withdrawal"):
             if path_id not in self.state.advs:
                 raise refuse(404, "not_found", "no such advisory")
         if method == "GET":
@@ -476,8 +536,9 @@ class Service:
         if route in ("deployment_get", "summary"):
             as_of = self._as_of(params)
             if route == "summary":
+                known = self._known(params, as_of)
                 return 200, dumps(state.summary() if as_of is None
-                                  else state.summary_at(as_of)).encode()
+                                  else state.summary_at(as_of, known)).encode()
             dep = state.deps[path_id]
             return 200, dumps({"deployment": dep.record() if as_of is None or as_of >= state.hw
                                else dep.record_at(as_of)}).encode()
@@ -495,6 +556,7 @@ class Service:
                 raise Invalid("after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
         as_of = self._as_of(params)
+        known = self._known(params, as_of)
         ecosystem = params.get("ecosystem")
         if ecosystem is not None and ecosystem not in ECOSYSTEMS:
             raise Invalid("unknown ecosystem")
@@ -504,7 +566,8 @@ class Service:
             dep = state.deps.get(deployment_id)
             if dep is None or (team_id is not None and dep.team_id != team_id):
                 raise refuse(404, "not_found", "no such deployment")
-        rows, more = state.exposure_page(team_id, deployment_id, after, limit, ecosystem, as_of)
+        rows, more = state.exposure_page(team_id, deployment_id, after, limit, ecosystem, as_of,
+                                         known)
         return 200, dumps({"exposures": rows, "has_more": more}).encode()
 
     def _as_of(self, params):
@@ -521,12 +584,30 @@ class Service:
                           f"{self.state.floor} to the highest accepted day")
         return day
 
+    def _known(self, params, as_of):
+        """The `known` day of a read: None without one, else a day from `as_of` (and from the
+        first day the service can show) to the highest accepted day; needs `as_of`."""
+        text = params.get("known")
+        if text is None:
+            return None
+        if as_of is None:
+            raise Invalid("known needs as_of")
+        if not (text.isascii() and text.isdigit() and len(text) <= 18):
+            raise Invalid("known must be a day")
+        day = int(text)
+        state = self.state
+        if not max(as_of, state.known_floor) <= day <= state.hw:
+            raise Invalid(f"known must be a day from {max(as_of, state.known_floor)} to the "
+                          "highest accepted day")
+        return day
+
     # ---- writes ------------------------------------------------------------------------
 
     def _post(self, route, caller, path_id, path, idem_key, raw):
         state = self.state
         body = parse_json(raw)
-        event = VALIDATORS[route](body)
+        event = v_amendment(body, state.advs[path_id].ecosystem) if route == "amendment" \
+            else VALIDATORS[route](body)
         if not valid_key(idem_key):
             raise Invalid("Idempotency-Key must be 1 to 200 characters")
         scope = caller[0] if caller[0] != "team" else "team:" + caller[1]
@@ -538,10 +619,11 @@ class Service:
             raise refuse(409, "idempotency_key_reuse",
                          "this Idempotency-Key was used for a different request")
         try:
-            if event["day"] < state.hw:
+            if event["day"] < state.hw and not (
+                    route == "scan" and event["day"] >= max(state.hw - LATE_DAYS, state.scan_floor)):
                 raise refuse(409, "stale_time", "day is lower than the highest accepted day")
             if path_id is not None:
-                key = "advisory_id" if route == "exploited" else "deployment_id"
+                key = "deployment_id" if route in ("scan", "change") else "advisory_id"
                 event[key] = path_id
             status, make = getattr(self, "_do_" + route)(event, caller)
         except HttpError as err:
@@ -593,10 +675,38 @@ class Service:
             raise refuse(409, "already_exists", "this advisory_id exists")
         return 201, lambda: {"advisory": self.state.advs[event["advisory_id"]].record()}
 
+    def _live_advisory(self, event):
+        adv = self.state.advs[event["advisory_id"]]
+        if adv.withdrawn_day is not None:
+            raise refuse(409, "withdrawn", "this advisory is withdrawn")
+        return adv
+
     def _do_exploited(self, event, caller):
-        if self.state.advs[event["advisory_id"]].exploited_day is not None:
+        adv = self._live_advisory(event)
+        if event.get("since", adv.published_day) < adv.published_day:
+            raise refuse(409, "before_publication", "since is before the advisory was published")
+        if adv.exploited_day is not None:
             raise refuse(409, "already_exploited", "this advisory is already flagged")
-        return 200, lambda: {"advisory": self.state.advs[event["advisory_id"]].record()}
+        return 200, lambda: {"advisory": adv.record()}
+
+    def _do_amendment(self, event, caller):
+        adv = self._live_advisory(event)
+        return 200, lambda: {"advisory": adv.record()}
+
+    def _do_withdrawal(self, event, caller):
+        adv = self._live_advisory(event)
+        return 200, lambda: {"advisory": adv.record()}
+
+    def _do_acceptance(self, event, caller):
+        state = self.state
+        dep = state.deps.get(event["deployment_id"])
+        if dep is None or (caller[0] == "team" and dep.team_id != caller[1]):
+            raise refuse(404, "not_found", "no such deployment")
+        if (event["deployment_id"], event["advisory_id"]) not in state.exp:
+            raise refuse(409, "not_exposed", "the deployment has no open exposure to this advisory")
+        return 201, lambda: {"acceptance": {
+            "deployment_id": event["deployment_id"], "advisory_id": event["advisory_id"],
+            "from": event["day"], "until": event["until"]}}
 
     def _do_scan(self, event, caller):
         for ecosystem, package, version in event["packages"]:
@@ -640,6 +750,37 @@ class Service:
             releases[pk] = tuple(k for k in keys if k not in gone) if gone else tuple(keys)
         return Shared(releases, state.req, deadline)
 
+    def _unreported(self, day) -> set:
+        """The deployments whose last planned upgrades, from the plans of days `day - 7` to
+        `day - 1`, have not been carried out: the latest plan in that window that lists the
+        deployment names packages that are all still installed, in the latest scan, at a version
+        strictly older (by the ecosystem's order) than planned. A package that is missing, or
+        at the planned version or a newer one, disqualifies the deployment. Computed from the
+        stored plans and the scans only, so it is the same after a restart or an import. The
+        planner uses it to rank only."""
+        state = self.state
+        latest: dict = {}
+        for when in range(max(day - 7, 0), day):
+            plan = state.plans.get(when)
+            if plan is None:
+                continue
+            listed: dict = {}
+            for dep_id, ecosystem, package, text in plan[1]:
+                listed.setdefault(dep_id, []).append((ecosystem, package, text))
+            latest.update(listed)          # a later plan replaces the deployment's earlier one
+        out = set()
+        for dep_id, packages in latest.items():
+            dep = state.deps.get(dep_id)
+            if dep is None:
+                continue
+            for ecosystem, package, text in packages:
+                held = dep.pkgs.get((ecosystem, package))
+                if held is None or not held[1] < _planned_key(ecosystem, text):
+                    break
+            else:
+                out.add(dep_id)
+        return out
+
     def _planner_inputs(self, mod, day, shared):
         """The planner's view of the state on `day`: deployments frozen on that day, and their
         fix_by pairs, are left out; yanked releases are not offered."""
@@ -648,11 +789,25 @@ class Service:
                                          {pk: pv[1] for pk, pv in d.pkgs.items()})
                        for i, d in state.deps.items() if not d.frozen_on(day)}
         advisories = {i: mod.Advisory(a.pk, a.ranges_t, a.severity, a.likelihood,
-                                      a.exploited_day) for i, a in state.advs.items()}
+                                      a.exploited_day)
+                      for i, a in state.advs.items() if a.withdrawn_day is None}
         fix_by = state.fix_by          # read-only for the planner
-        if len(deployments) < len(state.deps):
-            fix_by = {pair: due for pair, due in fix_by.items() if pair[0] in deployments}
+        accepted = self._accepted(day)
+        if len(deployments) < len(state.deps) or accepted:
+            fix_by = {pair: due for pair, due in fix_by.items()
+                      if pair[0] in deployments and pair not in accepted}
         return deployments, shared, advisories, fix_by, state.req
+
+    def _accepted(self, day) -> set:
+        """The open exposures accepted on `day`: rule 4 does not count them, and the planner
+        is not told of them."""
+        state = self.state
+        if not state.acc:
+            return _NONE
+        found = self._accepted_cache
+        if found is None or found[0] != (day, state.seq):
+            found = self._accepted_cache = ((day, state.seq), state.accepted_pairs(day))
+        return found[1]
 
     def _run_planner(self, mod, day, slots, shared):
         out = mod.plan(day, slots, *self._planner_inputs(mod, day, shared))
@@ -670,6 +825,7 @@ class Service:
         now = time.monotonic()
         started = min(now, self.arrived) if self.arrived is not None else now
         shared = self._shared(started + PLAN_SECONDS)
+        shared.unreported = self._unreported(day)
         if now > started + PLAN_SECONDS:
             # the request waited out its budget in the queue: a short fill may reach every slot
             filled = self._fill(day, slots, [], started, QUEUED_FILL_SECONDS)
@@ -799,6 +955,7 @@ class Service:
         deployment to one package are asked together: a set closes one of them when it moves
         the package to a release outside the ranges of one of their advisories."""
         state = self.state
+        skip = self._accepted(day)
         closing: dict[tuple, tuple] = {}          # (advisory, running key) -> releases that close it
         unknown = False
         for dep_id, held in state.dep_exp.items():
@@ -810,6 +967,8 @@ class Service:
             mine = chosen.get(dep_id)
             wanted: dict[tuple, list] = {}
             for adv_id, exposure in held.items():
+                if (dep_id, adv_id) in skip:
+                    continue
                 pk = (exposure.ecosystem, exposure.package)
                 if mine and pk in mine:
                     continue
@@ -909,9 +1068,12 @@ class Service:
             gone = state.yanked.get(pk)
             return [k for k in keys[bisect.bisect_right(keys, running):] if not gone or k not in gone]
 
+        skip = self._accepted(day)
         for count, ((dep_id, adv_id), exposure) in enumerate(state.exp.items()):
             if cost >= slots or (count & 63 == 63 and time.monotonic() > until):
                 break
+            if (dep_id, adv_id) in skip:
+                continue
             dep = state.deps[dep_id]
             if day % 7 not in dep.windows or dep.frozen_on(day):
                 continue
@@ -930,7 +1092,8 @@ class Service:
                     if cost >= slots:
                         break
                     if pk not in ranges_of:
-                        ranges_of[pk] = [state.advs[i].ranges_t for i in state.adv_by_pkg.get(pk, ())]
+                        ranges_of[pk] = [state.advs[i].ranges_t for i in state.adv_by_pkg.get(pk, ())
+                                         if state.advs[i].withdrawn_day is None]
                     try_add(dep_id, pk, [k for k in releases_after(pk, value[1])
                                          if not any(inside(k, r) for r in ranges_of[pk])])
         return out
@@ -960,6 +1123,8 @@ class Service:
                 "idempotency": [list(r) for r in idem],
                 "highest_day": state.hw if state else 0,
                 "as_of_floor": state.floor if state else 0,
+                "scan_floor": state.scan_floor if state else 0,
+                "known_floor": state.known_floor if state else 0,
                 "exposures": state.export_exposures() if state else []}
 
     def _export(self) -> str:
@@ -980,8 +1145,10 @@ class Service:
             version = doc.get("version")
             fields = {"format", "version", "reset", "events", "idempotency", "highest_day",
                       "exposures"}
-            if version == 3:
+            if version in (3, 4):
                 fields.add("as_of_floor")
+            if version == 4:
+                fields.update(("scan_floor", "known_floor"))
             if doc.get("format") != FORMAT or type(version) is not int \
                     or version not in IMPORTABLE_VERSIONS or set(doc) != fields:
                 raise Invalid("unknown document")
@@ -1006,21 +1173,24 @@ class Service:
                 seen.add((row[0], row[1]))
             # older exports list exposures without `via` (stage 2) and without `ecosystem` too
             # (stage 1); reads of the past start at the day an older export ended
-            shape = {1: (False, False), 2: (True, False), 3: (True, True)}[version]
+            shape = {1: (False, False, False), 2: (True, False, False), 3: (True, True, False),
+                     4: (True, True, True)}[version]
             highest = state.hw if state else 0
             if highest != doc["highest_day"] or \
                     (state.export_exposures(*shape) if state else []) != doc["exposures"]:
                 raise Invalid("document disagrees with its own events")
-            floor = doc["as_of_floor"] if version == 3 else highest
-            if not is_int(floor) or not 0 <= floor <= highest:
-                raise Invalid("bad as_of_floor")
+            floors = (doc["as_of_floor"] if version >= 3 else highest,
+                      doc["scan_floor"] if version == 4 else highest,
+                      doc["known_floor"] if version == 4 else highest)
+            if not all(is_int(floor) and 0 <= floor <= highest for floor in floors):
+                raise Invalid("bad floor")
             if state is not None:
-                state.floor = floor
+                state.floor, state.scan_floor, state.known_floor = floors
         except Invalid:
             raise
         except Exception as err:  # pylint: disable=broad-except
             raise Invalid(f"unusable document: {type(err).__name__}") from err
-        self.store.replace_all(doc["reset"], events, idem, floor) if doc["reset"] is not None \
+        self.store.replace_all(doc["reset"], events, idem, floors) if doc["reset"] is not None \
             else self._clear()
         self.state = state
         self.idem = {(r[0], r[1]): (r[2], r[3], r[4], r[5]) for r in idem}
