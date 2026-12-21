@@ -45,6 +45,7 @@ FILL_SECONDS = 0.08                      # how long filling the slots of an unpr
 REQUEST_SECONDS = 0.45                   # a request's whole budget: past it a fill gets MIN_FILL only
 MIN_FILL_SECONDS = 0.02
 QUEUED_FILL_SECONDS = 0.008              # the fill of a request that waited its budget out in the queue
+GIVE_UP_FILL_SECONDS = 1.0               # the fill of a plan whose rule 4 proof was given up
 PROOF_SECONDS = 15.0                     # the longest a request goes on proving rule 4 past its budget
 
 
@@ -730,8 +731,8 @@ class Service:
                 continue
             if shared.expired():
                 self._warn(f"rule 4 not settled on day {day} (slots {slots}) after "
-                           f"{PROOF_SECONDS:.0f} s; returning the plan that rule 3 allows")
-                return plan
+                           f"{PROOF_SECONDS:.0f} s; filling the slots rule 3 allows")
+                return self._fill(day, slots, plan, None, GIVE_UP_FILL_SECONDS)
             limit = min(limit * 4, 20_000_000)
 
     @staticmethod

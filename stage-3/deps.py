@@ -40,6 +40,7 @@ class Shared(dict):
         self.requires = requires
         self.deadline = deadline
         self.memo: dict = {}
+        self.repairs: dict = {}           # (kind, package, its running key, ...) -> moves that mend an edge
         self.dead: dict = {}              # inventory and plan -> upgrade -> [(paid answers, budget)]
         self.hits = self.misses = 0
 
@@ -172,6 +173,7 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
     failed: dict = {}          # state -> whether the failure was only for lack of depth
 
     newer_of: dict = {}
+    repairs = shared.repairs if shared is not None else {}    # the options of a broken requirement
 
     def newer(pk):
         found = newer_of.get(pk)
@@ -260,12 +262,19 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
                     options = []
                     break
                 if src in changed:                          # dst must move into the range
-                    found = [(dst, v) for v in newer(dst) if holds(v, low, high)]
+                    at = (1, dst, running.get(dst), low, high)
+                    found = repairs.get(at)
+                    if found is None:
+                        found = repairs[at] = [(dst, v) for v in newer(dst) if holds(v, low, high)]
                 else:                                       # src must move to a release that
                     there = after[dst]                      # drops or satisfies the edge
-                    found = [(src, v) for v in newer(src)
-                             if all(d != dst or holds(there, lo, hi)
-                                    for d, lo, hi in requires.get((src, v), ()))]
+                    at = (2, src, running[src], dst, there)
+                    found = repairs.get(at)
+                    if found is None:
+                        found = repairs[at] = [
+                            (src, v) for v in newer(src)
+                            if all(d != dst or holds(there, lo, hi)
+                                   for d, lo, hi in requires.get((src, v), ()))]
                 if options is None or len(found) < len(options):
                     options = found
                 if not options:
