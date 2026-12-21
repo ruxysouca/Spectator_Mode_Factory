@@ -1,6 +1,6 @@
 """Planner checks: rules 3 and 4 (stage-3 wording, stage-2 slots), and how targets are chosen.
 
-Run from stage-3/:  python -m unittest test_planner
+Run from stage-4/:  python -m unittest test_planner
 """
 import copy
 import itertools
@@ -213,6 +213,59 @@ class Slots(unittest.TestCase):
         advisories = {"A1": advisory(WREN, (V1, V2)), "A2": advisory(WREN, (V3, V4))}
         got = run(deployments, {WREN: (V1, V2, V3, V4)}, advisories, slots=1)
         self.assertEqual(slots_taken(got), 1)
+
+
+class Accepted(unittest.TestCase):
+    """Spec stage 4, "Accepted risk": the caller leaves an accepted pair out of `fix_by`, so a
+    move that keeps inside its ranges opens nothing new."""
+
+    def test_a_target_still_inside_an_accepted_range_is_worth_taking(self):
+        deployments = {"d1": deployment({ZLIB: V1}), "d2": deployment({LIBQ: V1})}
+        advisories = {"A1": advisory(ZLIB, (None, V2), severity=80),
+                      "B": advisory(ZLIB, (None, V4), severity=100),
+                      "C": advisory(LIBQ, (None, V2), severity=10)}
+        got = run(deployments, {ZLIB: (V1, V2), LIBQ: (V1, V2)}, advisories, slots=1,
+                  fix_by={("d1", "A1"): 30, ("d2", "C"): 30})
+        self.assertEqual(got, [up("d1", ZLIB, V2)])
+
+    def test_so_is_a_set_that_moves_a_package_whose_risk_is_accepted(self):
+        deployments = {"d1": deployment({ZLIB: V1, LIBQ: V1}),
+                       "d2": deployment({("plain", "tool"): V1})}
+        advisories = {"A1": advisory(ZLIB, (None, V2), severity=90),
+                      "B": advisory(LIBQ, (None, V4), severity=100),
+                      "C": advisory(("plain", "tool"), (None, V2), severity=10)}
+        releases = {ZLIB: (V1, V2), LIBQ: (V1, V2), ("plain", "tool"): (V1, V2)}
+        requires = {(ZLIB, V2): (need(LIBQ, V2),)}
+        got = run(deployments, releases, advisories, slots=2, requires=requires,
+                  fix_by={("d1", "A1"): 30, ("d2", "C"): 30})
+        self.assertEqual(by_deployment(got), [up("d1", LIBQ, V2), up("d1", ZLIB, V2)])
+
+    def test_an_accepted_pair_alone_asks_for_no_upgrade(self):
+        got = run({"d1": deployment({ZLIB: V1})}, {ZLIB: (V1, V2)},
+                  {"A1": advisory(ZLIB, (None, V2))}, fix_by={})
+        self.assertEqual(got, [])
+
+
+class Unreported(unittest.TestCase):
+    """A team that has not carried out what was last planned for a deployment ranks lower."""
+
+    class Releases(dict):
+        unreported = frozenset({"d1"})
+
+    deployments = {"d1": deployment({ZLIB: V1}, criticality=5),
+                   "d2": deployment({ZLIB: V1}, criticality=2)}
+    advisories = {"A1": advisory(ZLIB, (None, V2))}
+
+    def test_gives_its_slot_to_another(self):
+        releases = {ZLIB: (V1, V2)}
+        self.assertEqual(run(self.deployments, releases, self.advisories, slots=1),
+                         [up("d1", ZLIB, V2)])
+        self.assertEqual(run(self.deployments, self.Releases(releases), self.advisories, slots=1),
+                         [up("d2", ZLIB, V2)])
+
+    def test_still_takes_a_slot_that_would_stay_free(self):
+        got = run(self.deployments, self.Releases({ZLIB: (V1, V2)}), self.advisories, slots=2)
+        self.assertEqual(by_deployment(got), [up("d1", ZLIB, V2), up("d2", ZLIB, V2)])
 
 
 class RideAlong(unittest.TestCase):

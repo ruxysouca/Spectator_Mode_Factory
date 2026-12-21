@@ -6,6 +6,10 @@ package, equal exactly for the same version. The caller leaves out deployments t
 today and releases that are yanked. `requires[package, version]` lists what a release requires,
 as (required package, introduced | None, fixed | None).
 
+The caller's `fix_by` leaves out the exposures a team has accepted for the plan's day (spec
+stage 4, "Accepted risk"): an advisory that covers a running version without a pair there is such
+a risk, so it is nothing a plan has to close, nor something a move that keeps it newly opens.
+
 Rules (spec stage 3, "Plans"). The upgrades of one deployment are carried out together, and
 after them every requirement of an upgraded package and on an upgraded package holds (rule 3).
 Each `plain` upgrade takes a slot; the upgrades of any other package to one version take one
@@ -36,7 +40,9 @@ Value of moving a deployment's package to a target release:
   (a release can lie inside another advisory's range);
 * a positive gain is scaled by the share of the pair's weight it settles, because whatever
   stays open will need a second slot later;
-* and raised for a deployment whose next window is far off, since waiting costs more there.
+* and raised for a deployment whose next window is far off, since waiting costs more there;
+* lowered for a deployment in `releases.unreported`: its team has not carried out the upgrades
+  last planned for it, so a slot spent there is likely wasted (see UNREPORTED_WEIGHT).
 
 Upgrades worth nothing or less are taken only to fill a slot (rule 4).
 """
@@ -91,6 +97,9 @@ HORIZON = 10                # days of future weight that count
 DISCOUNT = 0.8              # per day ahead
 EXPLOIT_DELAY = 10.0        # days; mean wait assumed before a likely exploitation shows
 WAIT_POWER = 0.2            # how much a far-off next window raises a candidate
+# `releases.unreported`, when the service sets it: the deployments whose last planned upgrades
+# (within a week) are all still not reported. Ranking only; rules 3 and 4 do not look at it.
+UNREPORTED_WEIGHT = 0.3
 
 # Bound on one plan's work, so it answers in time on any input within spec §2. A unit is one
 # (held advisory, range) pair weighed, or one release scored for a pair; the largest simulated
@@ -174,6 +183,8 @@ class _Package:
         self.effects: dict[tuple, tuple] = {}               # see effect()
         self.wants: dict[P, list] | None = None             # see asks()
         self.table: dict[str, list[int]] = {}               # advisory -> weight by late_from
+        self.members = members
+        self.present: dict[V, tuple] = {}                   # running -> advisories covering it
         self.shared: dict[tuple, tuple[list[int], list[int]]] = {}  # see _outlook
         self.spans: dict[str, list[tuple[int, int]]] = {}   # advisory -> targets it covers
         self.fresh: dict[str, int] = {}                     # weight if opened today
@@ -222,32 +233,58 @@ class _Package:
                 merged.append((start, end))
         return merged
 
-    def _outlook(self, ids: tuple[str, ...]) -> tuple[list[int], list[int]]:
+    def accepted(self, running: V, ids: tuple[str, ...] = ()) -> tuple[str, ...]:
+        """The advisories covering `running` that are not among `ids`, the ones a pair holds:
+        the risk it has accepted."""
+        covering = self.present.get(running)
+        if covering is None:
+            covering = self.present[running] = tuple(
+                advisory_id for advisory_id, advisory in self.members
+                if any(_within(running, low, high) for low, high in advisory.ranges))
+        if covering == ids:                 # the usual case: the pair holds all that covers it
+            return ()
+        held = set(ids)                     # a pair may hold hundreds
+        return tuple(advisory_id for advisory_id in covering if advisory_id not in held)
+
+    def opened(self, target: int, accepted: tuple[str, ...]) -> int:
+        """The weight a move to `target` newly opens on a pair that holds nothing."""
+        return self.exposing[target] - sum(
+            self.fresh[advisory_id] for advisory_id in accepted
+            if any(start <= target < end for start, end in self.spans[advisory_id]))
+
+    def _outlook(self, ids: tuple[str, ...], accepted: tuple[str, ...]) -> tuple:
         """For a pair holding `ids`: the targets that close at least one of them, and at each
-        target the weight it would newly open. Pairs on the same release share this."""
-        found = self.shared.get(ids)
+        target the weight it would newly open, which is none for what it holds or has
+        `accepted`. Pairs on the same release share this."""
+        key = (ids, accepted)
+        found = self.shared.get(key)
         if found is None:
             again = [0] * (len(self.targets) + 1)
             count = [0] * (len(self.targets) + 1)
-            for advisory_id in ids:
+            for advisory_id in ids + accepted:
                 fresh = self.fresh[advisory_id]
                 for start, end in self.spans[advisory_id]:
                     again[start] += fresh
                     again[end] -= fresh
+            for advisory_id in ids:
+                for start, end in self.spans[advisory_id]:
                     count[start] += 1
                     count[end] -= 1
             closing = [index for index, covering in enumerate(accumulate(count[:-1]))
                        if covering < len(ids)]
             opening = list(map(sub, self.exposing, accumulate(again)))
-            found = self.shared[ids] = (closing, opening)
+            found = self.shared[key] = (closing, opening)
         return found
 
-    def effect(self, held: tuple[tuple[str, int], ...]) -> tuple:
+    def effect(self, held: tuple[tuple[str, int], ...],
+               accepted: tuple[str, ...] = ()) -> tuple:
         """(closing targets, gain at each target, held weight still open at each) for a pair
         holding `held` = ((advisory_id, late_from), ...)."""
-        found = self.effects.get(held)
+        key = (held, accepted)
+        found = self.effects.get(key)
         if found is None:
-            closing, opening = self._outlook(tuple(advisory_id for advisory_id, _ in held))
+            closing, opening = self._outlook(tuple(advisory_id for advisory_id, _ in held),
+                                             accepted)
             stuck_diff = [0] * (len(self.targets) + 1)
             total = 0
             for advisory_id, late_from in held:
@@ -258,12 +295,12 @@ class _Package:
                     stuck_diff[end] -= weight
             stuck = list(accumulate(stuck_diff[:-1]))
             gain = [total - kept - new for kept, new in zip(stuck, opening)]
-            found = self.effects[held] = (closing, gain, stuck)
+            found = self.effects[key] = (closing, gain, stuck)
         return found
 
     def newest_closing(self, running: V, ids: tuple[str, ...]) -> list[tuple[int, float]]:
         """The newest release after `running` that closes one of `ids`, valued at nothing."""
-        closing, _ = self._outlook(ids)
+        closing, _ = self._outlook(ids, self.accepted(running, ids))
         if not closing or self.targets[closing[-1]] <= running:
             return []
         return [(closing[-1], 0.0)]
@@ -275,7 +312,8 @@ class _Package:
         size = len(self.targets)
         if first == size:
             return []
-        closing, opening = self._outlook(tuple(advisory_id for advisory_id, _ in held))
+        ids = tuple(advisory_id for advisory_id, _ in held)
+        closing, opening = self._outlook(ids, self.accepted(running, ids))
         newer = bisect_left(closing, first)
         if newer == len(closing):
             return []
@@ -685,7 +723,9 @@ class _Unit:
         self.build = build                      # () -> _Config, shared and made on demand
         self.config: _Config | None = None
         self.ceiling = 0.0                      # the most its exposures can be worth
+        self.running = deployment.packages
         self.held: dict[P, tuple] = {}          # tied package -> its exposures
+        self.accepted: dict[P, tuple] = {}      # tied package -> advisories accepted on it
         self.signature: tuple = ()
         self.chosen: dict[P, int] = {}          # package -> target, decided
         self.stamp = 0                          # changes when `chosen` does
@@ -711,9 +751,13 @@ class _Unit:
         for package, target in add.items():
             held = self.held.get(package)
             if held is None:
-                gain -= packages[package].exposing[target]
+                accepted = self.accepted.get(package)
+                if accepted is None:
+                    accepted = self.accepted[package] = packages[package].accepted(
+                        self.running[package])
+                gain -= packages[package].opened(target, accepted)
             else:
-                _, gains, kept = packages[package].effect(held)
+                _, gains, kept = packages[package].effect(held, self.accepted[package])
                 gain += gains[target]
                 stuck += kept[target]
         return gain, stuck
@@ -848,7 +892,7 @@ class _Search:
         found = self.ranked[key] = []
         if self.nodes <= 0 or self.late():
             return found
-        closing, gains, kept = packages[package].effect(held)
+        closing, gains, kept = packages[package].effect(held, unit.accepted[package])
         n = config.index[package]
         domain = config.domains[n]
         options = []
@@ -1024,7 +1068,8 @@ def _choose(draft: _Draft, packages: dict, singles: list[tuple], groups: list[_A
                 if config.least(n, fixed, free_mask) > draft.free:
                     continue
                 domain = config.domains[n]
-                closing, _, _ = packages[package].effect(unit.held[package])
+                closing, _, _ = packages[package].effect(unit.held[package],
+                                                         unit.accepted[package])
                 for target in reversed(closing):
                     a = target + 1
                     if not domain >> a & 1:
@@ -1097,7 +1142,9 @@ def plan(day: int, slots: int, deployments: dict[str, Deployment],
     packages = {package: _Package(releases.get(package, ()), members[package], forecast,
                                   edges.get(package, frozenset()), needs.get(package, {}))
                 for package in sorted(wanted)}
+    unreported = getattr(releases, "unreported", ())
     factors = {deployment_id: _wait(day, deployments[deployment_id].windows) ** WAIT_POWER
+               * (UNREPORTED_WEIGHT if deployment_id in unreported else 1.0)
                for deployment_id in patchable}
 
     tied: dict[str, set] = {}
@@ -1134,6 +1181,8 @@ def plan(day: int, slots: int, deployments: dict[str, Deployment],
                 if exposures:
                     exposures.sort()
                     unit.held[package] = tuple(exposures)
+                    unit.accepted[package] = packages[package].accepted(
+                        deployment.packages[package], tuple(a for a, _ in exposures))
                     table = packages[package].table
                     unit.ceiling += sum(table[a][late] for a, late in exposures) * unit.weight
             unit.signature = tuple(unit.held.items())

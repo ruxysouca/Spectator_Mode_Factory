@@ -1,13 +1,14 @@
-"""Measure the planner: quarter loss against the stage-3 starting policy, and latency.
+"""Measure the planner: quarter loss against the stage-4 starting policy, and latency.
 
     python bench_planner.py latency
-    python bench_planner.py quarters --harness <dir with world_3.py and held.py> [--large]
+    python bench_planner.py quarters --harness <dir with world_4.py and held.py> [--large]
 
-`quarters` plays the official stage-3 simulator, unmodified, in process: the simulator keeps
+`quarters` plays the official stage-4 simulator, unmodified, in process: the simulator keeps
 the truth, checks every plan against spec §1 rules 3 and 4 (requirements, slots, freezes,
-yanks) and adds up the loss, while a stand-in below answers its requests from memory. It needs
-`httpx`, which the simulator imports; the service itself does not. `latency` needs the
-standard library only.
+yanks, accepted risk) and adds up the loss, while a stand-in below takes its requests. The
+stand-in asks the simulator which exposures the service should show (late scans, amendments
+and acceptances included), so it does not repeat that bookkeeping. It needs `httpx`, which
+the simulator imports; the service itself does not. `latency` needs the standard library only.
 """
 from __future__ import annotations
 
@@ -22,15 +23,12 @@ from concurrent.futures import ProcessPoolExecutor
 from planner import PLAIN, Advisory, Deployment, Upgrade, plan
 
 ECOSYSTEMS = (PLAIN, "wren", "heron", "crane")
+UNREPORTED_DAYS = 7             # how long an unreported plan counts against a deployment
 
 
 def _inside(version, ranges) -> bool:
     return any((low is None or version >= low) and (high is None or version < high)
                for low, high in ranges)
-
-
-def _fix_days(severity: int) -> int:
-    return 7 if severity >= 90 else 30 if severity >= 70 else 90 if severity >= 40 else 180
 
 
 def _within(version, low, high) -> bool:
@@ -39,7 +37,8 @@ def _within(version, low, high) -> bool:
 
 
 def starting_policy(day, slots, deployments, releases, advisories, fix_by, requires=None):
-    """Spec §14 as stages 2 and 3 change it, behind the planner's signature: walk the open
+    """Spec §14 as stages 2 to 4 change it (`fix_by` already leaves out what is accepted),
+    behind the planner's signature: walk the open
     exposures, heaviest first, adding the oldest closing release that rule 3 allows, until a
     walk adds nothing; then add the smallest set of upgrades that closes the first exposure a
     set can close, and walk again."""
@@ -140,45 +139,40 @@ def starting_policy(day, slots, deployments, releases, advisories, fix_by, requi
                     for package, version in moves.items()]
 
 
+class Releases(dict):
+    """The releases as the service hands them to the planner, with what it knows besides."""
+    unreported: set = set()
+
+
 class StandIn:
     """Just enough of the service, in memory, for the simulator to play a quarter."""
 
     def __init__(self, policy, sim):
-        self.policy, self.order, self.tops = policy, sim.order, sim.tops
+        self.policy, self.order = policy, sim.order
+        self.world = None               # the simulator, once it is made
         self.slowest_plan = 0.0
 
     def reset(self, body):
         self.deployments = {d["deployment_id"]: {"criticality": d["criticality"],
                                                  "windows": tuple(d["windows"]),
-                                                 "packages": {}, "written": {}}
+                                                 "packages": {}, "scanned": 0}
                             for d in body["deployments"]}
         self.releases, self.text, self.advisories = {}, {}, {}
-        self.requires, self.wanted = {}, {}
-        self.yanked, self.frozen = set(), {}
-        self.opened = {}            # (deployment_id, advisory_id) -> opened day
-        self.accepted = 0
+        self.asked = {}                 # deployment -> (day, upgrades) of its last plan
+        self.requires, self.yanked, self.frozen = {}, set(), {}
 
-    def _refresh(self, deployment_id, day):
-        packages = self.deployments[deployment_id]["packages"]
-        holds = {a for a, adv in self.advisories.items()
-                 if adv.package in packages and _inside(packages[adv.package], adv.ranges)}
-        for key in [k for k in self.opened if k[0] == deployment_id and k[1] not in holds]:
-            del self.opened[key]
-        for advisory_id in holds:
-            self.opened.setdefault((deployment_id, advisory_id), day)
-
-    def _due(self, key):
-        return self.opened[key] + _fix_days(self.advisories[key[1]].severity)
+    def _ranges(self, ecosystem, ranges):
+        return tuple(tuple(None if r[end] is None else self.order(ecosystem, r[end])
+                           for end in ("introduced", "fixed")) for r in ranges)
 
     def post(self, path, _token, body, _key):
         day, parts = body["day"], path.strip("/").split("/")
-        self.accepted = max(self.accepted, day)
         package = (body.get("ecosystem", PLAIN), body.get("package"))
         if path == "/releases":
             version = self.order(package[0], body["version"])
             insort(self.releases.setdefault(package, []), version)
             self.text[package, version] = body["version"]
-            wanted = self.wanted[package, version] = body.get("requires", [])
+            wanted = body.get("requires", [])
             if wanted:
                 self.requires[package, version] = tuple(
                     ((package[0], need["package"]),
@@ -194,89 +188,91 @@ class StandIn:
             self.frozen.setdefault(body["deployment_id"], []).append(
                 (body["from"], body["until"]))
             return 201, {}
+        if path == "/acceptances":
+            return 201, {}              # the simulator keeps them
         if path == "/advisories":
-            ranges = tuple(tuple(None if r[end] is None else self.order(package[0], r[end])
-                                 for end in ("introduced", "fixed")) for r in body["ranges"])
             self.advisories[body["advisory_id"]] = Advisory(
-                package, ranges, body["severity"], body["likelihood"], None)
-            for deployment_id, row in self.deployments.items():
-                if package in row["packages"]:
-                    self._refresh(deployment_id, day)
+                package, self._ranges(package[0], body["ranges"]), body["severity"],
+                body["likelihood"], None)
             return 201, {}
-        if parts[-1] == "exploited":
-            old = self.advisories[parts[1]]
-            self.advisories[parts[1]] = Advisory(old.package, old.ranges, old.severity,
-                                                 old.likelihood, day)
+        if path == "/plans":
+            return 201, {"plan": self._plan(day, body["slots"])}
+        if parts[0] == "advisories":
+            old = self.advisories.get(parts[1])
+            if parts[2] == "withdrawal":
+                self.advisories.pop(parts[1])
+            elif parts[2] == "exploited":
+                self.advisories[parts[1]] = Advisory(old.package, old.ranges, old.severity,
+                                                     old.likelihood, body.get("since", day))
+            else:
+                ranges = old.ranges if "ranges" not in body else \
+                    self._ranges(old.package[0], body["ranges"])
+                self.advisories[parts[1]] = Advisory(
+                    old.package, ranges, body.get("severity", old.severity), old.likelihood,
+                    old.exploited_day)
         elif parts[-1] == "changes":
             row = self.deployments[parts[1]]
             row["criticality"] = body.get("criticality", row["criticality"])
             row["windows"] = tuple(body.get("windows", row["windows"]))
         elif parts[-1] == "scans":
             row = self.deployments[parts[1]]
-            row["packages"], row["written"] = {}, {}
-            for entry in body["packages"]:
-                key = (entry.get("ecosystem", PLAIN), entry["package"])
-                row["packages"][key] = self.order(key[0], entry["version"])
-                row["written"][key] = entry["version"]
-            self._refresh(parts[1], day)
-        elif path == "/plans":
-            return 201, {"plan": self._plan(day, body["slots"])}
+            if day >= row["scanned"]:       # a late scan never changes what runs now
+                row["scanned"] = day
+                row["packages"] = {}
+                for entry in body["packages"]:
+                    key = (entry.get("ecosystem", PLAIN), entry["package"])
+                    row["packages"][key] = self.order(key[0], entry["version"])
         return 200, {}
+
+    def get(self, _path, _token, **_params):
+        """GET /exposures, the read the simulator checks itself against after each day."""
+        return {"exposures": self.world.shown(), "has_more": False}
 
     def _plan(self, day, slots):
         working = {d for d in self.deployments
                    if not any(start <= day <= end for start, end in self.frozen.get(d, ()))}
+        fix_by = {(row["deployment_id"], row["advisory_id"]): row["fix_by"]
+                  for row in self.world.rows_at(day)
+                  if row["deployment_id"] in working and row["accepted_until"] is None}
+        unreported = set()
+        for deployment_id, (when, moves) in self.asked.items():
+            running = self.deployments[deployment_id]["packages"]
+            if day - when <= UNREPORTED_DAYS and all(
+                    p in running and running[p] < v for p, v in moves):
+                unreported.add(deployment_id)
+        releases = Releases({p: tuple(v for v in versions if (p, v) not in self.yanked)
+                             for p, versions in self.releases.items()})
+        releases.unreported = unreported
         inputs = (
             day, slots,
             {d: Deployment(row["criticality"], row["windows"], row["packages"])
              for d, row in self.deployments.items() if d in working},
-            {p: tuple(v for v in versions if (p, v) not in self.yanked)
-             for p, versions in self.releases.items()},
+            releases,
             self.advisories,
-            {key: self._due(key) for key in self.opened if key[0] in working},
+            fix_by,
             self.requires)
         started = time.perf_counter()
         upgrades = self.policy(*inputs)
         self.slowest_plan = max(self.slowest_plan, time.perf_counter() - started)
+        planned: dict = {}
+        for u in upgrades:
+            planned.setdefault(u.deployment_id, []).append((u.package, u.version))
+        self.asked.update({d: (day, moves) for d, moves in planned.items()})
         return {"day": day, "slots": slots, "upgrades": [
             {"deployment_id": u.deployment_id, "ecosystem": u.package[0],
              "package": u.package[1], "version": self.text[u.package, u.version]}
             for u in upgrades]}
 
-    def get(self, _path, _token, **_params):
-        """GET /exposures, the one read the simulator makes while playing."""
-        rows, via = [], {}
-        for key in sorted(self.opened):
-            advisory = self.advisories[key[1]]
-            ecosystem, package = advisory.package
-            if key[0] not in via:
-                via[key[0]] = self._tops(self.deployments[key[0]]["written"])
-            rows.append({"via": via[key[0]][f"{ecosystem}/{package}"],
-                         "deployment_id": key[0], "advisory_id": key[1],
-                         "ecosystem": ecosystem, "package": package,
-                         "version": self.deployments[key[0]]["written"][advisory.package],
-                         "opened_day": self.opened[key], "fix_by": self._due(key),
-                         "exploited": advisory.exploited_day is not None,
-                         "overdue": self.accepted > self._due(key)})
-        return {"exposures": rows, "has_more": False}
-
-    def _tops(self, written):
-        """The simulator's own reading of which top-level packages pull each one in."""
-        def needs(name, version):
-            ecosystem, package = name.split("/")
-            return [(f"{ecosystem}/{need['package']}", need["range"])
-                    for need in self.wanted.get(
-                        ((ecosystem, package), self.order(ecosystem, version)), ())]
-        return self.tops({f"{e}/{p}": v for (e, p), v in written.items()}, needs)
-
 
 def _play(job):
     harness, seed, profile, large, policy = job
     sys.path.insert(0, harness)
-    sim = importlib.import_module("world_3")
+    sim = importlib.import_module("world_4")
     stand_in = StandIn(policy, sim)
-    sizes = sim.largest(profile) if large else {}
-    world = sim.World(sim.make_quarter(seed, profile=profile, **sizes), stand_in)
+    sizes = importlib.import_module("world_3").largest(
+        "shared" if profile == "interrupted" else profile) if large else {}
+    stand_in.world = world = sim.World(sim.make_quarter(seed, profile=profile, **sizes),
+                                       stand_in)
     return world.play().loss, stand_in.slowest_plan
 
 
@@ -388,7 +384,7 @@ def main():
     play = modes.add_parser("quarters")
     play.add_argument("--harness", required=True)
     play.add_argument("--seeds", default="101-104")
-    play.add_argument("--profiles", default="standard,shared,staggered")
+    play.add_argument("--profiles", default="standard,shared,staggered,interrupted")
     play.add_argument("--large", action="store_true", help="the largest quarter of spec §2")
     play.add_argument("--jobs", type=int, default=4)
     play.set_defaults(run=quarters)
