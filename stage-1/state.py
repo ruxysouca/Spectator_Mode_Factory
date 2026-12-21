@@ -64,11 +64,12 @@ class Adv:
 
 
 class Exposure:
-    __slots__ = ("package", "version", "opened_day", "fix_by")
+    __slots__ = ("package", "version", "opened_day", "fix_by", "late")
 
-    def __init__(self, package, version, opened_day, fix_by):
+    def __init__(self, package, version, opened_day, fix_by, late):
         self.package, self.version = package, version
         self.opened_day, self.fix_by = opened_day, fix_by
+        self.late = late                           # highest accepted day > fix_by
 
 
 class State:
@@ -89,8 +90,20 @@ class State:
         self.adv_by_pkg: dict[str, list] = {}
         self.running: dict[str, set] = {}             # package -> deployment ids running it
         self.exp: dict[tuple, Exposure] = {}
-        self.exp_keys: list[tuple] = []               # sorted (deployment_id, advisory_id)
+        self.fix_by: dict[tuple, int] = {}            # (deployment, advisory) -> fix-by day
         self.dep_exp: dict[str, dict] = {}            # deployment -> {advisory -> Exposure}
+        self.adv_exp: dict[str, set] = {}             # advisory -> deployments exposed to it
+        self.dep_order = sorted(self.deps)            # deployment ids in spec §9 order
+        self.team_deps: dict[str, list] = {}
+        for dep_id in self.dep_order:
+            self.team_deps.setdefault(self.deps[dep_id].team_id, []).append(dep_id)
+        # Incrementally kept summary aggregates (spec §11). Per deployment: the sum of
+        # severity x exploited-factor over its open exposures that are not overdue / overdue.
+        self.dep_units = {dep_id: [0, 0] for dep_id in self.deps}
+        self.n_overdue = 0
+        self.n_exploited = 0
+        self.by_fix: dict[int, set] = {}              # fix_by -> keys of exposures with it
+        self.fix_sorted: list[int] = []               # distinct fix_by values, ascending
         self.plans: dict[int, tuple] = {}             # day -> (slots, [(dep, pkg, version)])
 
     # ---- tokens --------------------------------------------------------------------------
@@ -102,31 +115,71 @@ class State:
 
     # ---- exposures -----------------------------------------------------------------------
 
+    @staticmethod
+    def _unit(adv) -> int:
+        """severity x (10 once exploited): an exposure's weight is criticality x unit
+        (x5 when overdue)."""
+        return adv.severity * (EXPLOITED_FACTOR if adv.exploited_day is not None else 1)
+
     def _open(self, dep_id, adv, package, version_text, day) -> None:
-        exposure = Exposure(package, version_text, day, day + fix_days(adv.severity))
+        fix_by = day + fix_days(adv.severity)
+        late = self.hw > fix_by
+        exposure = Exposure(package, version_text, day, fix_by, late)
         key = (dep_id, adv.advisory_id)
         self.exp[key] = exposure
-        bisect.insort(self.exp_keys, key)
+        self.fix_by[key] = fix_by
         self.dep_exp.setdefault(dep_id, {})[adv.advisory_id] = exposure
+        self.adv_exp.setdefault(adv.advisory_id, set()).add(dep_id)
+        self.dep_units[dep_id][1 if late else 0] += self._unit(adv)
+        if late:
+            self.n_overdue += 1
+        if adv.exploited_day is not None:
+            self.n_exploited += 1
+        bucket = self.by_fix.get(fix_by)
+        if bucket is None:
+            bucket = self.by_fix[fix_by] = set()
+            bisect.insort(self.fix_sorted, fix_by)
+        bucket.add(key)
 
     def _close(self, dep_id, advisory_id) -> None:
         key = (dep_id, advisory_id)
-        del self.exp[key]
-        pos = bisect.bisect_left(self.exp_keys, key)
-        del self.exp_keys[pos]
+        exposure = self.exp.pop(key)
+        del self.fix_by[key]
+        adv = self.advs[advisory_id]
         held = self.dep_exp[dep_id]
         del held[advisory_id]
         if not held:
             del self.dep_exp[dep_id]
+        self.adv_exp[advisory_id].discard(dep_id)
+        self.dep_units[dep_id][1 if exposure.late else 0] -= self._unit(adv)
+        if exposure.late:
+            self.n_overdue -= 1
+        if adv.exploited_day is not None:
+            self.n_exploited -= 1
+        self.by_fix[exposure.fix_by].discard(key)
+
+    def _advance(self, day: int) -> None:
+        """Raise the highest accepted day: exposures whose fix-by day it passes turn overdue."""
+        low = bisect.bisect_left(self.fix_sorted, self.hw)
+        high = bisect.bisect_left(self.fix_sorted, day)
+        for fix_by in self.fix_sorted[low:high]:
+            for key in self.by_fix[fix_by]:
+                exposure = self.exp[key]
+                unit = self._unit(self.advs[key[1]])
+                units = self.dep_units[key[0]]
+                units[0] -= unit
+                units[1] += unit
+                exposure.late = True
+                self.n_overdue += 1
+        self.hw = day
 
     # ---- the one mutation ----------------------------------------------------------------
 
     def apply(self, event: dict) -> None:
-        kind = event["t"]
-        getattr(self, "_apply_" + kind)(event)
         day = event["day"]
         if day > self.hw:
-            self.hw = day
+            self._advance(day)
+        getattr(self, "_apply_" + event["t"])(event)
 
     def _apply_release(self, ev) -> None:
         package, vt = ev["package"], parse_version(ev["version"])
@@ -155,6 +208,11 @@ class State:
         if adv.exploited_day is not None:
             raise StateError("already exploited")
         adv.exploited_day = ev["day"]
+        exposed = self.adv_exp.get(adv.advisory_id, ())
+        self.n_exploited += len(exposed)
+        extra = adv.severity * (EXPLOITED_FACTOR - 1)
+        for dep_id in exposed:
+            self.dep_units[dep_id][1 if self.exp[(dep_id, adv.advisory_id)].late else 0] += extra
 
     def _apply_scan(self, ev) -> None:
         dep = self.deps[ev["deployment_id"]]
@@ -228,7 +286,7 @@ class State:
             "deployment_id": key[0], "advisory_id": key[1], "package": exposure.package,
             "version": exposure.version, "opened_day": exposure.opened_day,
             "fix_by": exposure.fix_by, "exploited": adv.exploited_day is not None,
-            "overdue": self.hw > exposure.fix_by,
+            "overdue": exposure.late,
         }
 
     def weight(self, key, exposure: Exposure, day: int) -> int:
@@ -241,6 +299,15 @@ class State:
         return value
 
     def summary(self) -> dict:
+        """The fleet as of the highest accepted day, from the incremental aggregates."""
+        risk = 0
+        for dep_id, (fresh, late) in self.dep_units.items():
+            risk += self.deps[dep_id].criticality * (fresh + OVERDUE_FACTOR * late)
+        return {"day": self.hw, "open_exposures": len(self.exp), "overdue": self.n_overdue,
+                "exploited_open": self.n_exploited, "risk": risk}
+
+    def summary_slow(self) -> dict:
+        """The same summary recomputed from scratch (reference for tests)."""
         overdue = exploited = risk = 0
         for key, exposure in self.exp.items():
             if self.hw > exposure.fix_by:
@@ -254,26 +321,35 @@ class State:
     def exposure_page(self, team_id, deployment_id, after, limit):
         """(rows, has_more): open exposures visible to `team_id` (None: all), optionally of one
         deployment, strictly after the cursor pair `after`, at most `limit` of them."""
-        keys = self.exp_keys
-        start = 0
         if deployment_id is not None:
-            start = bisect.bisect_left(keys, (deployment_id,))
-        if after is not None:
-            start = max(start, bisect.bisect_right(keys, after))
+            order = [deployment_id]
+        elif team_id is not None:
+            order = self.team_deps.get(team_id, [])
+        else:
+            order = self.dep_order
+        start = bisect.bisect_left(order, after[0]) if after is not None else 0
         rows = []
-        for i in range(start, len(keys)):
-            key = keys[i]
-            if deployment_id is not None and key[0] != deployment_id:
-                break
-            if team_id is not None and self.deps[key[0]].team_id != team_id:
+        for i in range(start, len(order)):
+            dep_id = order[i]
+            held = self.dep_exp.get(dep_id)
+            if not held:
                 continue
-            if len(rows) == limit:
-                return rows, True
-            rows.append(self.exposure_row(key, self.exp[key]))
+            advisory_ids = sorted(held)
+            if after is not None and dep_id == after[0]:
+                advisory_ids = advisory_ids[bisect.bisect_right(advisory_ids, after[1]):]
+            for advisory_id in advisory_ids:
+                if len(rows) == limit:
+                    return rows, True
+                rows.append(self.exposure_row((dep_id, advisory_id), held[advisory_id]))
         return rows, False
 
     def export_exposures(self) -> list:
-        return [self.exposure_row(k, self.exp[k]) for k in self.exp_keys]
+        rows = []
+        for dep_id in self.dep_order:
+            held = self.dep_exp.get(dep_id)
+            for advisory_id in sorted(held or ()):
+                rows.append(self.exposure_row((dep_id, advisory_id), held[advisory_id]))
+        return rows
 
     # ---- inputs of the planner -----------------------------------------------------------
 
