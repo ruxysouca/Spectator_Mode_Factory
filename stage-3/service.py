@@ -33,8 +33,9 @@ except Exception:  # pylint: disable=broad-except
 
 MAX_DAY = 2 ** 63 - 1
 FORMAT = "exposure-state"
-FORMAT_VERSION = 2                       # version 1 is the stage-1 service's own format
-IMPORTABLE_VERSIONS = (1, 2)
+FORMAT_VERSION = 3                       # versions 1 and 2 are the earlier stages' formats
+IMPORTABLE_VERSIONS = (1, 2, 3)
+MAX_REQUIRES = 10
 
 
 class HttpError(Exception):
@@ -141,14 +142,41 @@ def validate_reset(body) -> dict:
 
 # ---- request bodies ------------------------------------------------------------------------
 
+def check_range(ecosystem, item):
+    """One range as §3 writes it, its bounds in `ecosystem`; the range as given."""
+    exact(item, ("introduced", "fixed"))
+    low = None if item["introduced"] is None else check_version(ecosystem, item["introduced"])
+    high = None if item["fixed"] is None else check_version(ecosystem, item["fixed"])
+    if low is not None and high is not None and not low < high:
+        raise Invalid("introduced must be older than fixed")
+    return {"introduced": item["introduced"], "fixed": item["fixed"]}
+
+
+def check_requires(ecosystem, package, value):
+    """The `requires` of a release: up to 10 requirements, each of another package of the
+    ecosystem, at most one per package, as given."""
+    if not isinstance(value, list) or len(value) > MAX_REQUIRES:
+        raise Invalid(f"requires must be a list of at most {MAX_REQUIRES} requirements")
+    clean, seen = [], set()
+    for item in value:
+        exact(item, ("package", "range"))
+        name = item["package"]
+        if not is_name(name) or name == package or name in seen:
+            raise Invalid("a requirement names another package, once")
+        seen.add(name)
+        clean.append({"package": name, "range": check_range(ecosystem, item["range"])})
+    return clean
+
+
 def v_release(body):
-    exact(body, ("package", "version", "day"), ("ecosystem",))
+    exact(body, ("package", "version", "day"), ("ecosystem", "requires"))
     ecosystem = check_ecosystem(body)
     if not is_name(body["package"]):
         raise Invalid("bad package name")
     check_version(ecosystem, body["version"])
+    requires = check_requires(ecosystem, body["package"], body.get("requires", []))
     return {"t": "release", "ecosystem": ecosystem, "package": body["package"],
-            "version": body["version"], "day": check_day(body["day"])}
+            "version": body["version"], "requires": requires, "day": check_day(body["day"])}
 
 
 def v_yank(body):
@@ -170,14 +198,7 @@ def v_advisory(body):
     ranges = body["ranges"]
     if not isinstance(ranges, list) or not 1 <= len(ranges) <= 10:
         raise Invalid("ranges must hold 1 to 10 ranges")
-    clean = []
-    for item in ranges:
-        exact(item, ("introduced", "fixed"))
-        low = None if item["introduced"] is None else check_version(ecosystem, item["introduced"])
-        high = None if item["fixed"] is None else check_version(ecosystem, item["fixed"])
-        if low is not None and high is not None and not low < high:
-            raise Invalid("introduced must be older than fixed")
-        clean.append({"introduced": item["introduced"], "fixed": item["fixed"]})
+    clean = [check_range(ecosystem, item) for item in ranges]
     severity, likelihood = body["severity"], body["likelihood"]
     if not is_int(severity) or not 0 <= severity <= 100:
         raise Invalid("severity must be an integer from 0 to 100")
@@ -348,6 +369,7 @@ class Service:
             state = State(reset)
             for event in events:
                 state.apply(event)
+            state.floor = self.store.load_floor()
             self.state = state
         self.idem = {(s, k): (p, h, st, r) for s, k, p, h, st, r in idem}
 
@@ -429,15 +451,19 @@ class Service:
 
     def _get(self, route, caller, path_id, query):
         state = self.state
-        if route == "deployment_get":
-            return 200, dumps({"deployment": state.deps[path_id].record()}).encode()
-        if route == "advisory_get":
-            return 200, dumps({"advisory": state.advs[path_id].record()}).encode()
-        if route == "summary":
-            return 200, dumps(state.summary()).encode()
         params = {}
         for name, value in parse_qsl(query, keep_blank_values=True):
             params.setdefault(name, value)
+        if route == "advisory_get":
+            return 200, dumps({"advisory": state.advs[path_id].record()}).encode()
+        if route in ("deployment_get", "summary"):
+            as_of = self._as_of(params)
+            if route == "summary":
+                return 200, dumps(state.summary() if as_of is None
+                                  else state.summary_at(as_of)).encode()
+            dep = state.deps[path_id]
+            return 200, dumps({"deployment": dep.record() if as_of is None or as_of >= state.hw
+                               else dep.record_at(as_of)}).encode()
         limit = 100
         if "limit" in params:
             text = params["limit"]
@@ -451,6 +477,7 @@ class Service:
             if len(parts) != 2 or not is_id(parts[0]) or not is_id(parts[1]):
                 raise Invalid("after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
+        as_of = self._as_of(params)
         ecosystem = params.get("ecosystem")
         if ecosystem is not None and ecosystem not in ECOSYSTEMS:
             raise Invalid("unknown ecosystem")
@@ -460,8 +487,22 @@ class Service:
             dep = state.deps.get(deployment_id)
             if dep is None or (team_id is not None and dep.team_id != team_id):
                 raise refuse(404, "not_found", "no such deployment")
-        rows, more = state.exposure_page(team_id, deployment_id, after, limit, ecosystem)
+        rows, more = state.exposure_page(team_id, deployment_id, after, limit, ecosystem, as_of)
         return 200, dumps({"exposures": rows, "has_more": more}).encode()
+
+    def _as_of(self, params):
+        """The `as_of` day of a read: None without one, else a day from the first one the
+        service can show to the highest accepted day."""
+        text = params.get("as_of")
+        if text is None:
+            return None
+        if not (text.isascii() and text.isdigit() and len(text) <= 18):
+            raise Invalid("as_of must be a day")
+        day = int(text)
+        if not self.state.floor <= day <= self.state.hw:
+            raise Invalid("as_of must be a day from "
+                          f"{self.state.floor} to the highest accepted day")
+        return day
 
     # ---- writes ------------------------------------------------------------------------
 
@@ -508,7 +549,8 @@ class Service:
         if parse(pk[0], event["version"]) in self.state.rel_text.get(pk, ()):
             raise refuse(409, "already_released", "this package version is already released")
         return 201, lambda: {"release": {"ecosystem": pk[0], "package": pk[1],
-                                         "version": event["version"], "day": event["day"]}}
+                                         "version": event["version"], "day": event["day"],
+                                         "requires": event["requires"]}}
 
     def _do_yank(self, event, caller):
         state = self.state
@@ -676,6 +718,7 @@ class Service:
         return {"format": FORMAT, "version": FORMAT_VERSION, "reset": reset, "events": events,
                 "idempotency": [list(r) for r in idem],
                 "highest_day": state.hw if state else 0,
+                "as_of_floor": state.floor if state else 0,
                 "exposures": state.export_exposures() if state else []}
 
     def _export(self) -> str:
@@ -693,9 +736,13 @@ class Service:
             if not isinstance(digest, str) or \
                     hashlib.sha256(canonical(doc).encode()).hexdigest() != digest:
                 raise Invalid("digest mismatch")
-            if doc.get("format") != FORMAT or type(doc.get("version")) is not int or doc["version"] not in IMPORTABLE_VERSIONS or \
-                    set(doc) != {"format", "version", "reset", "events", "idempotency",
-                                 "highest_day", "exposures"}:
+            version = doc.get("version")
+            fields = {"format", "version", "reset", "events", "idempotency", "highest_day",
+                      "exposures"}
+            if version == 3:
+                fields.add("as_of_floor")
+            if doc.get("format") != FORMAT or type(version) is not int \
+                    or version not in IMPORTABLE_VERSIONS or set(doc) != fields:
                 raise Invalid("unknown document")
             events, idem = doc["events"], doc["idempotency"]
             if not isinstance(events, list) or not isinstance(idem, list):
@@ -716,15 +763,23 @@ class Service:
                         and is_int(row[4])) or (row[0], row[1]) in seen:
                     raise Invalid("bad idempotency record")
                 seen.add((row[0], row[1]))
-            stage1 = doc["version"] == 1          # its exposure rows name no ecosystem
-            if (state.hw if state else 0) != doc["highest_day"] or \
-                    (state.export_exposures(not stage1) if state else []) != doc["exposures"]:
+            # older exports list exposures without `via` (stage 2) and without `ecosystem` too
+            # (stage 1); reads of the past start at the day an older export ended
+            shape = {1: (False, False), 2: (True, False), 3: (True, True)}[version]
+            highest = state.hw if state else 0
+            if highest != doc["highest_day"] or \
+                    (state.export_exposures(*shape) if state else []) != doc["exposures"]:
                 raise Invalid("document disagrees with its own events")
+            floor = doc["as_of_floor"] if version == 3 else highest
+            if not is_int(floor) or not 0 <= floor <= highest:
+                raise Invalid("bad as_of_floor")
+            if state is not None:
+                state.floor = floor
         except Invalid:
             raise
         except Exception as err:  # pylint: disable=broad-except
             raise Invalid(f"unusable document: {type(err).__name__}") from err
-        self.store.replace_all(doc["reset"], events, idem) if doc["reset"] is not None \
+        self.store.replace_all(doc["reset"], events, idem, floor) if doc["reset"] is not None \
             else self._clear()
         self.state = state
         self.idem = {(r[0], r[1]): (r[2], r[3], r[4], r[5]) for r in idem}

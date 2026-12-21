@@ -345,7 +345,7 @@ class Stage1Import(Base):
         self.assertEqual(rows[("d1", "A1")]["opened_day"], 0)
         # the new state exports as stage 2 and imports again
         _, doc = self.srv.call("GET", "/_test/export")
-        self.assertEqual(doc["version"], 2)
+        self.assertEqual(doc["version"], 3)
         before = [self.get(OPS, p) for p in ("/summary", "/exposures", "/deployments/d3")]
         self.assertEqual(self.srv.call("POST", "/_test/reset", RESET)[0], 204)
         self.assertEqual(self.srv.call("POST", "/_test/import", doc)[0], 204)
