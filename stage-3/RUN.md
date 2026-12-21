@@ -68,7 +68,21 @@ From `stage-3/`: `python -m unittest discover -s tests` and `python -m unittest 
 
 ## Known limitation
 
-State access is serialised, as in earlier stages. 50 simultaneous `POST /plans` on distinct
-days over a dense state (about 180k exposures) complete in roughly 2.7 to 3.6 s in total, so
-the later ones in the burst exceed the 1 s request limit. Plans on the same day, reads, scans
-and summaries stay well under 1 s with 50 in flight.
+State access is serialised, as in earlier stages.
+
+Plan latency (measured by the builders; rule 4 is never traded for speed):
+
+- A single plan on the QA pin shape (54k exposures, requirements pinning the next 3
+  packages) takes about 0.7-0.9 s cold; on lockstep chains about 0.3-0.5 s.
+- The rule 4 proof is capped at 0.9 s from request arrival. If it is unsettled by then, the
+  plan is filled with every upgrade rule 3 allows and returned, and
+  `[plan-fallback] rule 4 not settled` is logged. Residual risk: only when the proof is
+  unsettled AND fewer upgrades than `slots` can be filled does the plan have fewer than
+  `slots` upgrades without a proof that rule 4 holds. On Alpha's 58k-exposure pin generator
+  a single plan takes about 0.96 s and ends in this fill path.
+- 50 simultaneous `POST /plans` on distinct days are serialised and can exceed the 1 s
+  request limit on adversarial dense requirement shapes: about 28 s total (slowest 27.5 s)
+  on Alpha's pin generator (QA measured 3.5-56 s on pin before the fixes). On the dense
+  180k-exposure shape without requirements the slowest is about 0.9 s.
+- Plans on the same day, reads (including `as_of` with an `ecosystem` filter, about 0.13 s),
+  scans and summaries stay well under 1 s with 50 in flight.

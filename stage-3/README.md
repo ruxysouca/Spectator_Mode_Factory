@@ -9,6 +9,8 @@ of stage-2 exports.
 
 - Build, start, configuration and limitations: see `RUN.md`.
 - Design: see `DESIGN.md`.
+- Plan latency: the rule 4 proof is capped at 0.9 s from arrival; see "Known limitation" in
+  `RUN.md` for the residual risk and burst behaviour.
 - Files: `server.py` (HTTP), `service.py`, `state.py`, `store.py` (core, history and
   persistence), `vers.py` (version parsing/ordering), `deps.py` (requirements, `via`, bundles),
   `planner.py` (optimizer), `baseline.py` (reference planner), `dashboard.py` (page),
