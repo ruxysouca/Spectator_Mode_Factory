@@ -1,7 +1,6 @@
 # Running Exposure (Stage 4)
 
-This folder starts as the frozen stage-3 service; the stage-4 behaviour is documented here
-as it is integrated.
+This folder is the stage-3 service extended to stage 4 (design: `DESIGN.md`).
 
 Requires Docker only. No outbound network is needed at run time (standard-library Python, no
 dependencies to download).
@@ -39,8 +38,25 @@ Stop: `docker stop <container>` (SIGTERM; SIGKILL is also safe).
 - **History (stage 3).** `GET /exposures`, `GET /summary` and `GET /deployments/{id}` accept
   `as_of` (a day from the history floor to the highest accepted day) and show the fleet as it
   stood at the end of that day.
-- **Import (stage 3).** `POST /_test/import` accepts stage-3, stage-2 and stage-1 exports.
-  After a stage-2 import, `as_of` must be at least the highest day the export recorded.
+- **Import (stages 3, 2, 1).** `POST /_test/import` accepts stage-4, stage-3, stage-2 and
+  stage-1 exports. After a stage-2 import, `as_of` must be at least the highest day the export
+  recorded; imports of stage-3 exports set floors for late scans and `known` reads (see
+  `DESIGN.md`; fixture `tests/fixtures/stage3_export.json`).
+- **Revisions (stage 4).** Feed amendments (`POST /advisories/{id}/amendments`: `ranges`
+  and/or `severity`) and withdrawals (`POST /advisories/{id}/withdrawal`); advisory records
+  carry `amended_day` and `withdrawn_day`; amending, withdrawing or flagging a withdrawn
+  advisory is `409 withdrawn`. An exploited flag may carry `since` (`409 before_publication`
+  when earlier than publication).
+- **Late scans (stage 4).** A scan may be up to 14 days behind the highest accepted day;
+  deployment records carry `last_scan_day`.
+- **Reading what was known (stage 4).** `GET /exposures` and `GET /summary` accept `known`
+  with `as_of`: day `as_of` as the service knew it at the end of day `known`.
+- **Accepted risk (stage 4).** `POST /acceptances` (ops, or a team for its own deployments);
+  every exposure record carries `accepted_until`, and an accepted exposure is not overdue
+  (see `DESIGN.md` and `tests/test_api_stage4.py` for the exact rules).
+- **Failed upgrades (stage 4).** A deployment whose recently planned upgrades are still not
+  reported by its scans is ranked lower by the planner (ranking only; rules 3 and 4 are
+  unchanged).
 - **Dashboard.** `GET /dashboard` serves a single self-contained page (inline CSS/JS, no
   external requests); enter the ops token to view the summary and exposures.
 
@@ -67,7 +83,10 @@ curl http://localhost:8080/health
 ## Tests
 
 From `stage-4/`: `python -m unittest discover -s tests` and `python -m unittest discover`
-(Python 3.12).
+(Python 3.12). Stage-4 tests: `tests/test_api_stage4.py`, `tests/test_bitemporal.py`,
+`tests/test_api_unreported.py` (fixture `tests/fixtures/stage3_export.json`). Benchmarks (not
+run by the suites): `tests/bench_s4.py`, `tests/bench_http_s4.py`, `bench_planner.py`,
+`tests/bench_pin.py`, `tests/bench_dense.py`, `tests/bench_chain.py`.
 
 ## Known limitation
 
@@ -85,7 +104,9 @@ Plan latency (measured by the builders; rule 4 is never traded for speed):
   Otherwise a plan with fewer upgrades than slots has been proved complete, and a plan with
   all slots used needs no proof. On the QA pin shape with 36 or 1000 slots the proof is
   unsettled and the plan ends in this fill path (about 0.83 s).
-- A burst of distinct-day plans is served one at a time (about 0.6 s each on the dense
+- Stage 4: a burst of distinct-day plans can take up to about 3 s in total (builders' figure);
+  `docker stop` ends the process with exit code 137 (SIGKILL; state is safe).
+- Stage-3 note: a burst of distinct-day plans is served one at a time (about 0.6 s each on the dense
   requirement shape). 50 simultaneous `POST /plans` on distinct days can therefore exceed the
   1 s request limit on adversarial dense requirement shapes: about 29 s total (slowest 27.3 s)
   on Alpha's pin generator (QA measured 3.5-56 s on pin before the fixes, and up to 19 s on
