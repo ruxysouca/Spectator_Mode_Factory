@@ -241,7 +241,10 @@ class _Package:
             covering = self.present[running] = tuple(
                 advisory_id for advisory_id, advisory in self.members
                 if any(_within(running, low, high) for low, high in advisory.ranges))
-        return tuple(advisory_id for advisory_id in covering if advisory_id not in ids)
+        if covering == ids:                 # the usual case: the pair holds all that covers it
+            return ()
+        held = set(ids)                     # a pair may hold hundreds
+        return tuple(advisory_id for advisory_id in covering if advisory_id not in held)
 
     def opened(self, target: int, accepted: tuple[str, ...]) -> int:
         """The weight a move to `target` newly opens on a pair that holds nothing."""
