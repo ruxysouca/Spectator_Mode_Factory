@@ -22,6 +22,7 @@ shape = sys.argv[1] if len(sys.argv) > 1 else "pin3"
 slots = int(sys.argv[2]) if len(sys.argv) > 2 else 20
 seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 prof = "--prof" in sys.argv
+ECO = os.environ.get("ECO", "wren")
 sys.path.insert(0, stage)
 import service as sm  # noqa: E402
 if os.environ.get("NOPLANNER"): sm._planner = None
@@ -44,14 +45,14 @@ for i, nm in enumerate(names):
     for v in range(top):
         reqs = [{"package": names[i + k], "range": {"introduced": f"1.{v}.0", "fixed": f"1.{v+1}.0"}}
                 for k in range(1, fan + 1) if i + k < N]
-        call(FEED, "/releases", {"ecosystem": "wren", "package": nm, "version": f"1.{v}.0", "day": 0, "requires": reqs})
+        call(FEED, "/releases", {"ecosystem": ECO, "package": nm, "version": f"1.{v}.0", "day": 0, "requires": reqs})
 for a in range(600):
     nm = rng.choice(names); k = rng.randint(V // 2, V - 1)
-    call(FEED, "/advisories", {"advisory_id": f"A{a:03}", "ecosystem": "wren", "package": nm,
+    call(FEED, "/advisories", {"advisory_id": f"A{a:03}", "ecosystem": ECO, "package": nm,
          "ranges": [{"introduced": None, "fixed": f"1.{k}.0"}], "severity": rng.randint(10, 90), "likelihood": rng.randint(0, 100), "day": 0})
 for j in range(D):
     s = rng.randint(0, N - 30); base = rng.randint(0, V // 2)
-    pk = [{"ecosystem": "wren", "package": names[i], "version": f"1.{base}.0"} for i in range(s, s + 30)]
+    pk = [{"ecosystem": ECO, "package": names[i], "version": f"1.{base}.0"} for i in range(s, s + 30)]
     call(SCANNER, f"/deployments/d{j:03}/scans", {"day": 0, "packages": pk})
 print("exposures", len(svc.state.exp), "releases", sum(len(v) for v in svc.state.rel_sorted.values()), flush=True)
 times = []
@@ -67,4 +68,24 @@ for day in range(4):
     if pr:
         s = io.StringIO(); pstats.Stats(pr, stream=s).sort_stats("cumulative").print_stats(18); print(s.getvalue()[:3500])
 print("slowest", max(times))
+if "--burst" in sys.argv:           # 50 requests at once on distinct days: they queue on the lock
+    import threading
+    took, codes = [], []
+
+    def one(day):
+        t0 = time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()):
+            status, raw = svc.handle("POST", "/plans", "Bearer " + OPS, f"b{day}",
+                                     json.dumps({"day": day, "slots": slots}).encode())
+        took.append(time.monotonic() - t0)
+        codes.append((status, len(json.loads(raw)["plan"]["upgrades"]) if status == 201 else 0))
+    threads = [threading.Thread(target=one, args=(10 + i,)) for i in range(50)]
+    t0 = time.monotonic()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print(f"burst of 50 distinct days: wall {time.monotonic() - t0:.2f}s slowest {max(took):.2f}s "
+          f"accepted {sum(c[0] == 201 for c in codes)} upgrades/plan "
+          f"{[c[1] for c in sorted(codes)][:8]}...")
 shutil.rmtree(d, ignore_errors=True)

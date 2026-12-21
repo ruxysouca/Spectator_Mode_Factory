@@ -222,6 +222,26 @@ class Plans(unittest.TestCase):
         self.assertIsInstance(seen[0], service_mod.Shared)
         self.assertGreaterEqual(seen[0].misses, 1)
 
+    def test_a_request_that_waited_out_its_budget_in_the_queue_gets_a_cheap_valid_plan(self):
+        self.bundle_world()
+        self.release("other", "1.0.0")
+        self.release("other", "2.0.0")
+        self.scan("d1", other="1.0.0")
+        asked = []
+        service_mod._planner = self.planner(lambda *a: asked.append(1) or [])
+        self.svc.arrived = service_mod.time.monotonic() - 5.0        # it queued for 5 s
+        try:
+            made = self.svc._make_plan(0, 3)
+        finally:
+            self.svc.arrived = None
+        self.assertEqual(asked, [])                                   # no search was started
+        self.assertEqual(made, [("d1", pk("other"), key("2.0.0"))])  # what rule 3 allows, cheaply
+        # through the front door: the clock starts when the request arrives, not at the lock
+        self.assertEqual(self.svc.arrived, None)
+        service_mod._planner = self.saved
+        self.assertEqual({(u["package"], u["version"]) for u in self.plan(0, 3)},
+                         {("libz", "1.1.0"), ("api", "2.0.0"), ("worker", "2.0.0")})   # idle: in full
+
     def test_shared_free_targets_cost_nothing_at_capacity(self):
         self.bundle_world()
         self.scan("d1", libz="1.0.0", api="1.0.0", worker="1.0.0")

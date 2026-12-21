@@ -44,6 +44,7 @@ GRACE_SECONDS = 0.08                     # what the baseline may still search af
 FILL_SECONDS = 0.08                      # how long filling the slots of an unproven plan may take
 REQUEST_SECONDS = 0.45                   # a request's whole budget: past it a fill gets MIN_FILL only
 MIN_FILL_SECONDS = 0.02
+QUEUED_FILL_SECONDS = 0.008              # the fill of a request that waited its budget out in the queue
 
 
 class HttpError(Exception):
@@ -363,6 +364,7 @@ def valid_key(key) -> bool:
 class Service:
     def __init__(self, data_dir: str):
         self.lock = threading.RLock()
+        self.arrived = None                 # when the request being handled came in (monotonic)
         self.store = Store(data_dir)
         self.state: State | None = None
         self.idem: dict[tuple, tuple] = {}
@@ -394,9 +396,14 @@ class Service:
 
     def handle(self, method, target, authorization, idem_key, raw):
         path, _, query = target.partition("?")
+        arrived = time.monotonic()           # the time budget of a plan counts the wait for the lock
         try:
             with self.lock:
-                return self._dispatch(method, path, query, authorization, idem_key, raw)
+                self.arrived = arrived
+                try:
+                    return self._dispatch(method, path, query, authorization, idem_key, raw)
+                finally:
+                    self.arrived = None
         except HttpError as err:
             return self._error(err)
         except Invalid as err:
@@ -656,7 +663,12 @@ class Service:
         time or nodes, which is not a "no") is filled up with upgrades that rule 3 allows until
         it uses every slot: a plan that uses all its slots satisfies rule 4 whatever else could
         have been added."""
-        started = time.monotonic()
+        now = time.monotonic()
+        started = min(now, self.arrived) if self.arrived is not None else now
+        if now > started + PLAN_SECONDS:
+            # the request waited out its budget in the queue: no search, only upgrades that
+            # rule 3 allows, as many as a short fill finds (never more than slots)
+            return self._fill(day, slots, [], started, QUEUED_FILL_SECONDS)
         shared = self._shared(started + PLAN_SECONDS)
         verdict = False
         if _planner is not None:
@@ -780,7 +792,7 @@ class Service:
                 unknown = True
         return None if unknown else False
 
-    def _fill(self, day, slots, plan, started=None):
+    def _fill(self, day, slots, plan, started=None, fixed=None):
         """`plan` with upgrades added, while slots remain, that rule 3 lets join it: first ones
         that close an open exposure, then ones that open none (a release outside every
         advisory range of its package). Used when the rule 4 proof timed out: a plan that
@@ -796,6 +808,8 @@ class Service:
         if started is not None:
             until = min(until, started + REQUEST_SECONDS)
         until = max(until, now + MIN_FILL_SECONDS)
+        if fixed is not None:
+            until = now + fixed
         contexts: dict[str, Context] = {}
 
         def try_add(dep_id, pk, targets) -> bool:
