@@ -73,9 +73,9 @@ State access is serialised, as in earlier stages.
 Plan latency (measured by the builders; rule 4 is never traded for speed):
 
 - A single plan on the QA pin shape (54k exposures, requirements pinning the next 3
-  packages) takes about 0.65-0.85 s cold; on lockstep chains about 0.02-0.4 s.
+  packages) takes about 0.63-0.90 s cold; on lockstep chains about 0.02-0.4 s.
 - The rule 4 proof is capped at 0.75 s from request arrival; the fill after it takes at most
-  0.08 s, so the worst case is about 0.85 s on an idle service. A plan returns fewer upgrades
+  0.08 s, so the worst case is about 0.9 s on an idle service. A plan returns fewer upgrades
   than slots without a proof of rule 4 only when BOTH the exact proof is unsettled 0.75 s
   after the request arrived AND rule-3-valid upgrades cannot fill every slot; the service
   then logs `[plan-fallback] rule 4 not settled` and fills every slot rule 3 allows.
@@ -85,7 +85,8 @@ Plan latency (measured by the builders; rule 4 is never traded for speed):
 - A burst of distinct-day plans is served one at a time (about 0.6 s each on the dense
   requirement shape). 50 simultaneous `POST /plans` on distinct days can therefore exceed the
   1 s request limit on adversarial dense requirement shapes: about 29 s total (slowest 27.3 s)
-  on Alpha's pin generator (QA measured 3.5-56 s on pin before the fixes). On the dense
-  180k-exposure shape without requirements the slowest is about 0.9 s.
+  on Alpha's pin generator (QA measured 3.5-56 s on pin before the fixes, and up to 19 s on
+  this version, 20 s on the earlier candidate). On the dense 180k-exposure shape without
+  requirements Alpha measured about 0.9 s for the slowest; QA did not re-measure it.
 - Plans on the same day, reads (including `as_of` with an `ecosystem` filter, about 0.13 s),
   scans and summaries stay well under 1 s with 50 in flight.
