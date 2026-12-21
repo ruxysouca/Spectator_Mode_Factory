@@ -73,15 +73,18 @@ State access is serialised, as in earlier stages.
 Plan latency (measured by the builders; rule 4 is never traded for speed):
 
 - A single plan on the QA pin shape (54k exposures, requirements pinning the next 3
-  packages) takes about 0.7-0.9 s cold; on lockstep chains about 0.3-0.5 s.
-- The rule 4 proof is capped at 0.9 s from request arrival. If it is unsettled by then, the
-  plan is filled with every upgrade rule 3 allows and returned, and
-  `[plan-fallback] rule 4 not settled` is logged. Residual risk: only when the proof is
-  unsettled AND fewer upgrades than `slots` can be filled does the plan have fewer than
-  `slots` upgrades without a proof that rule 4 holds. On Alpha's 58k-exposure pin generator
-  a single plan takes about 0.96 s and ends in this fill path.
-- 50 simultaneous `POST /plans` on distinct days are serialised and can exceed the 1 s
-  request limit on adversarial dense requirement shapes: about 28 s total (slowest 27.5 s)
+  packages) takes about 0.65-0.85 s cold; on lockstep chains about 0.02-0.4 s.
+- The rule 4 proof is capped at 0.75 s from request arrival; the fill after it takes at most
+  0.08 s, so the worst case is about 0.85 s on an idle service. A plan returns fewer upgrades
+  than slots without a proof of rule 4 only when BOTH the exact proof is unsettled 0.75 s
+  after the request arrived AND rule-3-valid upgrades cannot fill every slot; the service
+  then logs `[plan-fallback] rule 4 not settled` and fills every slot rule 3 allows.
+  Otherwise a plan with fewer upgrades than slots has been proved complete, and a plan with
+  all slots used needs no proof. On the QA pin shape with 36 or 1000 slots the proof is
+  unsettled and the plan ends in this fill path (about 0.83 s).
+- A burst of distinct-day plans is served one at a time (about 0.6 s each on the dense
+  requirement shape). 50 simultaneous `POST /plans` on distinct days can therefore exceed the
+  1 s request limit on adversarial dense requirement shapes: about 29 s total (slowest 27.3 s)
   on Alpha's pin generator (QA measured 3.5-56 s on pin before the fixes). On the dense
   180k-exposure shape without requirements the slowest is about 0.9 s.
 - Plans on the same day, reads (including `as_of` with an `ecosystem` filter, about 0.13 s),
