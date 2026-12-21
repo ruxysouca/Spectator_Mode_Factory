@@ -98,6 +98,12 @@ def parse(ecosystem: str, text) -> tuple:
     return parser(text)
 
 
+def compare(ecosystem: str, left: str, right: str) -> int:
+    """-1, 0 or 1 as version `left` is older than, the same as, or newer than `right`."""
+    a, b = parse(ecosystem, left), parse(ecosystem, right)
+    return (a > b) - (a < b)
+
+
 def try_parse(ecosystem: str, text):
     """Like `parse`, but None for text that is not a version."""
     try:
@@ -129,13 +135,3 @@ def fix_days(severity: int) -> int:
         if severity >= floor:
             return days
     return 180
-
-
-# Stage-1 helpers, kept until every caller names an ecosystem.
-def parse_version(text):
-    """The key of a plain version, or None."""
-    return try_parse("plain", text)
-
-
-def render(version: tuple) -> str:
-    return f"{version[0]}.{version[1]}.{version[2]}"

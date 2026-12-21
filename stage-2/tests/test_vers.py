@@ -167,5 +167,18 @@ class Oracle(unittest.TestCase):
                 self.assertEqual((a1 < a2) - (a1 > a2), (b1 < b2) - (b1 > b2), eco)
 
 
+class Compare(unittest.TestCase):
+    def test_compare_texts(self):
+        self.assertEqual(vers.compare("plain", "1.2.0", "1.10.0"), -1)
+        self.assertEqual(vers.compare("heron", "2.0", "2.0.0"), 0)
+        self.assertEqual(vers.compare("wren", "1.0.0-1", "1.0.0-alpha"), 1)
+        self.assertEqual(vers.compare("crane", "1.0~rc1", "1.0"), -1)
+        self.assertTrue(issubclass(vers.VersionError, ValueError))
+        with self.assertRaises(ValueError):
+            vers.compare("plain", "1.2", "1.2.0")
+        with self.assertRaises(ValueError):
+            vers.compare("pip", "1", "1")
+
+
 if __name__ == "__main__":
     unittest.main()

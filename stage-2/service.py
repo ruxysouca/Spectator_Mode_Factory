@@ -22,10 +22,6 @@ try:  # the optimising planner is optional at import time; baseline.py is the sa
     import planner as _planner
     _planner.plan  # noqa: B018
     _planner.Deployment, _planner.Advisory, _planner.Upgrade  # noqa: B018
-    if getattr(_planner, "INTERFACE", 1) != baseline.INTERFACE:
-        print("[plan-fallback] planner.py does not implement the current interface; "
-              "using the baseline policy", file=sys.stderr, flush=True)
-        _planner = None
 except Exception:  # pylint: disable=broad-except
     _planner = None
 
@@ -575,24 +571,27 @@ class Service:
 
     # ---- planning ----------------------------------------------------------------------
 
-    def _planner_inputs(self, mod):
+    def _planner_inputs(self, mod, day):
+        """The planner's view of the state on `day`: deployments frozen on that day, and their
+        fix_by pairs, are left out; yanked releases are not offered."""
         state = self.state
         deployments = {i: mod.Deployment(d.criticality, tuple(d.windows),
-                                         {pk: pv[1] for pk, pv in d.pkgs.items()},
-                                         tuple(d.freezes))
-                       for i, d in state.deps.items()}
+                                         {pk: pv[1] for pk, pv in d.pkgs.items()})
+                       for i, d in state.deps.items() if not d.frozen_on(day)}
         releases = {}
         for pk, keys in state.rel_sorted.items():
             gone = state.yanked.get(pk)
             releases[pk] = tuple(k for k in keys if k not in gone) if gone else tuple(keys)
         advisories = {i: mod.Advisory(a.pk, a.ranges_t, a.severity, a.likelihood,
                                       a.exploited_day) for i, a in state.advs.items()}
-        # fix_by and release_text are the state's own maps: read-only for the planner
-        return deployments, releases, advisories, state.fix_by, state.rel_text
+        fix_by = state.fix_by          # read-only for the planner
+        if len(deployments) < len(state.deps):
+            fix_by = {pair: due for pair, due in fix_by.items() if pair[0] in deployments}
+        return deployments, releases, advisories, fix_by
 
     def _run_planner(self, mod, day, slots):
-        out = mod.plan(day, slots, *self._planner_inputs(mod))
-        return [(u.deployment_id, (u.ecosystem, u.package), tuple(u.version)) for u in out]
+        out = mod.plan(day, slots, *self._planner_inputs(mod, day))
+        return [(u.deployment_id, tuple(u.package), tuple(u.version)) for u in out]
 
     def _make_plan(self, day, slots):
         if _planner is not None:

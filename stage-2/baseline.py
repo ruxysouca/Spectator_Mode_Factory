@@ -4,19 +4,19 @@ Used by the service when `planner.py` is missing, raises, or returns a plan that
 3 and 4 of §1. It declares the same types and `plan` signature as `planner.py`.
 
 Inputs (all read-only):
-  deployments  {deployment_id: Deployment(criticality, windows, packages, freezes)}
-               packages: {(ecosystem, package): version key}; freezes: ((from, until), ...)
+  deployments  {deployment_id: Deployment(criticality, windows, packages)}; deployments frozen on
+               the day are not passed
+               packages: {(ecosystem, package): version key}
   releases     {(ecosystem, package): ascending tuple of version keys}, yanked releases removed
-  advisories   {advisory_id: Advisory(pkg, ranges, severity, likelihood, exploited_day)}
-               pkg: (ecosystem, package); ranges: ((introduced key|None, fixed key|None), ...)
-  fix_by       {(deployment_id, advisory_id): fix-by day} for every open exposure
-  release_text {(ecosystem, package): {version key: the version as it was released}}
+  advisories   {advisory_id: Advisory(package, ranges, severity, likelihood, exploited_day)}
+               package: (ecosystem, package); ranges: ((introduced key|None, fixed key|None), ...)
+  fix_by       {(deployment_id, advisory_id): fix-by day} for every open exposure not frozen
+Output: [Upgrade(deployment_id, (ecosystem, package), version key)]; the service maps the key
+back to the release as it was released.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-
-INTERFACE = 2
 
 
 @dataclass(frozen=True)
@@ -24,12 +24,11 @@ class Deployment:
     criticality: int
     windows: tuple
     packages: dict
-    freezes: tuple = ()
 
 
 @dataclass(frozen=True)
 class Advisory:
-    pkg: tuple
+    package: tuple
     ranges: tuple
     severity: int
     likelihood: int
@@ -39,9 +38,8 @@ class Advisory:
 @dataclass(frozen=True)
 class Upgrade:
     deployment_id: str
-    ecosystem: str
-    package: str
-    version: tuple          # the version key; its text is release_text[(ecosystem, package)][key]
+    package: tuple          # (ecosystem, name)
+    version: tuple          # the version key, one of releases[package]
 
 
 def _inside(version, ranges) -> bool:
@@ -52,13 +50,11 @@ def _inside(version, ranges) -> bool:
 
 
 def open_for_upgrades(deployment, day) -> bool:
-    """Spec rule 3: the day is in the windows and the deployment is not frozen on it."""
-    if day % 7 not in deployment.windows:
-        return False
-    return not any(start <= day <= until for start, until in deployment.freezes)
+    """Spec rule 3: the day is in the windows (the service already left out frozen ones)."""
+    return day % 7 in deployment.windows
 
 
-def plan(day, slots, deployments, releases, advisories, fix_by, release_text=None) -> list:
+def plan(day, slots, deployments, releases, advisories, fix_by) -> list:
     """Rank open exposures on upgradable deployments by weight and walk the list. For each
     deployment and package without an upgrade yet, take the oldest newer release outside
     every range of the ranked advisory that keeps the plan within `slots` slots (an upgrade
@@ -70,7 +66,7 @@ def plan(day, slots, deployments, releases, advisories, fix_by, release_text=Non
         adv = advisories.get(adv_id)
         if dep is None or adv is None or not open_for_upgrades(dep, day):
             continue
-        if adv.pkg not in dep.packages:
+        if adv.package not in dep.packages:
             continue
         weight = dep.criticality * adv.severity
         if adv.exploited_day is not None and adv.exploited_day <= day:
@@ -82,7 +78,7 @@ def plan(day, slots, deployments, releases, advisories, fix_by, release_text=Non
     chosen, seen, groups, used = [], set(), set(), 0
     for _, dep_id, adv_id in ranked:
         adv = advisories[adv_id]
-        pk = adv.pkg
+        pk = adv.package
         if (dep_id, pk) in seen:
             continue
         running = deployments[dep_id].packages[pk]
@@ -97,6 +93,6 @@ def plan(day, slots, deployments, releases, advisories, fix_by, release_text=Non
             if pk[0] != "plain":
                 groups.add(group)
             used += extra
-            chosen.append(Upgrade(dep_id, pk[0], pk[1], candidate))
+            chosen.append(Upgrade(dep_id, pk, candidate))
             break
     return chosen
