@@ -439,8 +439,7 @@ class Service:
         self.state = None
         if reset is not None:
             state = State(reset)
-            for event in events:
-                state.apply(event)
+            state.replay(events)
             state.floor, state.scan_floor, state.known_floor = self.store.load_floors()
             self.state = state
         self.idem = {(s, k): (p, h, st, r) for s, k, p, h, st, r in idem}
@@ -1158,10 +1157,11 @@ class Service:
             state = None
             if doc["reset"] is not None:
                 state = State(validate_reset(doc["reset"]))
-                for event in events:
+
+                def check(event):
                     if not isinstance(event, dict):
                         raise Invalid("bad event")
-                    state.apply(event)
+                state.replay(events, check)
             elif events:
                 raise Invalid("events without a reset")
             seen = set()
