@@ -1,9 +1,13 @@
-"""Planner checks: spec §1 rules 3 and 4 with stage-2 slots, and how a target is chosen.
+"""Planner checks: rules 3 and 4 (stage-3 wording, stage-2 slots), and how targets are chosen.
 
-Run from stage-2/:  python -m unittest test_planner
+Run from stage-3/:  python -m unittest test_planner
 """
 import copy
+import itertools
+import os
 import random
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -39,10 +43,48 @@ def open_exposures(deployments, advisories, due=30):
             if adv.package in dep.packages and inside(dep.packages[adv.package], adv.ranges)}
 
 
-def run(deployments, releases, advisories, *, day=0, slots=10, fix_by=None):
+def run(deployments, releases, advisories, *, day=0, slots=10, fix_by=None, requires=None):
     if fix_by is None:
         fix_by = open_exposures(deployments, advisories)
-    return plan(day, slots, deployments, releases, advisories, fix_by)
+    return plan(day, slots, deployments, releases, advisories, fix_by, requires or {})
+
+
+def need(pk, introduced=None, fixed=None):
+    return (pk, introduced, fixed)
+
+
+def holds_after(running, changes, requires):
+    """Rule 3 from the spec's words: with all of `changes` made, every requirement of an
+    upgraded package and every requirement on an upgraded package holds."""
+    after = {**running, **changes}
+    for package, version in after.items():
+        for required, low, high in requires.get((package, version), ()):
+            if package not in changes and required not in changes:
+                continue
+            found = after.get(required)
+            if found is None or not inside(found, ((low, high),)):
+                return False
+    return True
+
+
+def closing_set(running, open_on, releases, advisories, requires, chosen, paid, free):
+    """Rule 4 by trying everything: some upgrades of one deployment, beside the `chosen`
+    ones, that rule 3 allows, that take at most `free` new slots and close an exposure."""
+    names = sorted(package for package in running if package not in chosen)
+    options = [[None] + [v for v in releases.get(package, ()) if v > running[package]]
+               for package in names]
+    for picked in itertools.product(*options):
+        added = {package: v for package, v in zip(names, picked) if v is not None}
+        cost = sum(package[0] == "plain" or (package, v) not in paid
+                   for package, v in added.items())
+        if cost > free:
+            continue
+        if not any(package in added and not inside(added[package], advisories[a].ranges)
+                   for a, package in open_on):
+            continue
+        if holds_after(running, {**chosen, **added}, requires):
+            return added
+    return None
 
 
 def by_deployment(upgrades):
@@ -293,7 +335,7 @@ class RandomFleets(unittest.TestCase):
         fix_by = {key: rng.randint(0, 60) for key in open_exposures(deployments, advisories)}
         given = copy.deepcopy((deployments, releases, advisories, fix_by))
 
-        got = plan(day, slots, deployments, releases, advisories, fix_by)
+        got = plan(day, slots, deployments, releases, advisories, fix_by, {})
 
         self.assertEqual((deployments, releases, advisories, fix_by), given)
         self.assertLessEqual(slots_taken(got), slots)
@@ -359,6 +401,323 @@ class Ranking(unittest.TestCase):
         backward = plan(0, 5, backwards(deployments), backwards(releases),
                         backwards(advisories), backwards(fix_by))
         self.assertEqual(forward, backward)
+
+
+API, LIBZ, WORKER = ("plain", "api"), ("plain", "libz"), ("plain", "worker")
+N1, N2, N3 = (1, 0), (2, 0), (3, 0)
+
+
+class Requirements(unittest.TestCase):
+    """api needs libz below 2.0 until api 2.0, which needs libz 2.0 or newer."""
+
+    releases = {API: (N1, N2), LIBZ: (N1, N2)}
+    requires = {(API, N1): (need(LIBZ, N1, N2),), (API, N2): (need(LIBZ, N2),)}
+    advisories = {"A1": advisory(LIBZ, (None, N2))}
+
+    def fleet(self, api=N1, libz=N1):
+        return {"d1": deployment({API: api, LIBZ: libz})}
+
+    def test_upgrades_that_have_to_go_together_are_chosen_together(self):
+        got = run(self.fleet(), self.releases, self.advisories, requires=self.requires, slots=2)
+        self.assertEqual(by_deployment(got), [up("d1", API, N2), up("d1", LIBZ, N2)])
+
+    def test_a_set_that_does_not_fit_is_not_started(self):
+        got = run(self.fleet(), self.releases, self.advisories, requires=self.requires, slots=1)
+        self.assertEqual(got, [])
+
+    def test_a_requirement_of_a_yanked_running_version_still_holds(self):
+        # api 1.0 is no longer offered, yet it runs and needs libz below 2.0.
+        releases = {API: (), LIBZ: (N1, N2)}
+        self.assertEqual(run(self.fleet(), releases, self.advisories, requires=self.requires), [])
+
+    def test_a_requirement_of_a_package_not_run_rules_a_release_out(self):
+        requires = {(LIBZ, N3): (need(WORKER, N1),)}
+        got = run({"d1": deployment({LIBZ: N1})}, {LIBZ: (N1, N2, N3)}, self.advisories,
+                  requires=requires)
+        self.assertEqual(got, [up("d1", LIBZ, N2)])
+
+    def test_packages_that_need_each_other_move_together(self):
+        requires = {(API, v): (need(LIBZ, v, (v[0] + 1, 0)),) for v in (N1, N2)}
+        requires.update({(LIBZ, v): (need(API, v, (v[0] + 1, 0)),) for v in (N1, N2)})
+        got = run(self.fleet(), self.releases, self.advisories, requires=requires, slots=2)
+        self.assertEqual(by_deployment(got), [up("d1", API, N2), up("d1", LIBZ, N2)])
+
+    def test_a_chain_of_requirements_is_followed(self):
+        releases = {API: (N1, N2), LIBZ: (N1, N2), WORKER: (N1, N2)}
+        requires = dict(self.requires)
+        requires[WORKER, N1] = (need(API, N1, N2),)
+        requires[WORKER, N2] = (need(API, N2),)
+        got = run({"d1": deployment({API: N1, LIBZ: N1, WORKER: N1})}, releases,
+                  self.advisories, requires=requires, slots=3)
+        self.assertEqual(by_deployment(got),
+                         [up("d1", API, N2), up("d1", LIBZ, N2), up("d1", WORKER, N2)])
+
+    def test_the_cheaper_way_round_a_requirement_is_taken(self):
+        # libz 2.0 closes the exposure but drags api along; libz 1.5 closes it alone.
+        releases = {API: (N1, N2), LIBZ: (N1, (1, 5), N2)}
+        got = run(self.fleet(), releases, {"A1": advisory(LIBZ, (None, (1, 5)))},
+                  requires=self.requires, slots=1)
+        self.assertEqual(got, [up("d1", LIBZ, (1, 5))])
+
+    def test_a_shared_release_paid_for_one_deployment_frees_it_for_another(self):
+        api, libz = ("wren", "api"), ("wren", "libz")
+        requires = {(api, N1): (need(libz, N1, N2),), (api, N2): (need(libz, N2),)}
+        deployments = {f"d{i}": deployment({api: N1, libz: N1}) for i in range(1, 6)}
+        got = run(deployments, {api: (N1, N2), libz: (N1, N2)}, {"A1": advisory(libz, (None, N2))},
+                  requires=requires, slots=2)
+        self.assertEqual(len(got), 10)
+        self.assertEqual(slots_taken(got), 2)
+
+    def test_two_entries_on_one_package_must_both_hold(self):
+        requires = {(API, N2): (need(LIBZ, N2), need(LIBZ, None, N3)),
+                    (API, N1): (need(LIBZ, N1),)}
+        advisories = {"A1": advisory(API, (None, N2))}
+        for libz, expected in (((N1, N2), [up("d1", API, N2), up("d1", LIBZ, N2)]),
+                               ((N1, N3), [])):
+            got = run(self.fleet(), {API: (N1, N2), LIBZ: libz}, advisories, requires=requires)
+            self.assertEqual(by_deployment(got), expected, libz)
+
+    def test_an_unexposed_deployment_only_rides_where_requirements_allow(self):
+        api, libz = ("wren", "api"), ("wren", "libz")
+        requires = {(api, N1): (need(libz, N1, N2),)}
+        deployments = {"d1": deployment({libz: N1}), "d2": deployment({libz: (1, 5), api: N1}),
+                       "d3": deployment({libz: (1, 5)})}
+        got = run(deployments, {libz: (N1, (1, 5), N2)}, {"A1": advisory(libz, (None, (1, 5)))},
+                  requires=requires)
+        self.assertEqual(by_deployment(got), [up("d1", libz, N2), up("d3", libz, N2)])
+
+
+class RandomRequirements(unittest.TestCase):
+    """Random fleets with requirements among their packages; rule 4 is checked by trying every
+    set of upgrades of every deployment."""
+
+    def test_keep_every_rule(self):
+        self._many(3000)
+
+    def test_keep_every_rule_when_the_ranking_search_is_cut_short(self):
+        for name, value in (("PLAN_NODES", 0), ("PLAN_ARCS", 0), ("RANK_NODES", 1),
+                            ("RANK_TARGETS", 0), ("WORK_LIMIT", 0)):
+            with mock.patch.object(planner, name, value):
+                self._many(500, name)
+
+    def test_keep_every_rule_where_requirements_are_tangled(self):
+        # The listed seeds once combined two sets of upgrades that rule 3 allows only apart.
+        self._many(1500, fleet=random_tangled_fleet)
+        for seed in (19064, 19529, 26498):
+            with self.subTest(seed=seed):
+                self._check(random.Random(seed), random_tangled_fleet)
+
+    def _many(self, count, limit=None, fleet=None):
+        for seed in range(count):
+            with self.subTest(seed=seed, limit=limit):
+                self._check(random.Random(seed), fleet or random_dependent_fleet)
+
+    def _check(self, rng, fleet, offered=None):
+        given = fleet(rng)
+        day, slots, deployments, releases, advisories, fix_by, requires = copy.deepcopy(given)
+        if offered:
+            releases = offered(releases, requires)
+
+        got = plan(day, slots, deployments, releases, advisories, fix_by, requires)
+
+        self.assertEqual((deployments, releases, advisories, fix_by, requires), given[2:])
+        self.assertLessEqual(slots_taken(got), slots)
+        chosen = {}
+        for upgrade in got:
+            dep = deployments[upgrade.deployment_id]
+            moves = chosen.setdefault(upgrade.deployment_id, {})
+            self.assertNotIn(upgrade.package, moves)
+            moves[upgrade.package] = upgrade.version
+            self.assertIn(day % 7, dep.windows)
+            self.assertIn(upgrade.version, releases[upgrade.package])
+            self.assertGreater(upgrade.version, dep.packages[upgrade.package])
+        for deployment_id, moves in chosen.items():
+            self.assertTrue(holds_after(deployments[deployment_id].packages, moves, requires),
+                            (deployment_id, moves))
+        free = slots - slots_taken(got)
+        if not free:
+            return
+        paid = {(u.package, u.version) for u in got if u.package[0] != "plain"}
+        for deployment_id, dep in deployments.items():
+            if day % 7 not in dep.windows:
+                continue
+            moves = chosen.get(deployment_id, {})
+            open_on = [(a, advisories[a].package) for d, a in fix_by
+                       if d == deployment_id and advisories[a].package not in moves]
+            if open_on:
+                self.assertIsNone(closing_set(dep.packages, open_on, releases, advisories,
+                                              requires, moves, paid, free),
+                                  (deployment_id, moves, free))
+
+
+class TriesEverything:
+    """Stands in for the service's deps module: `bundle` by trying every set."""
+
+    class SearchLimit(RuntimeError):
+        pass
+
+    class Shared(dict):
+        deadline = None
+
+        def __init__(self, releases, requires):
+            super().__init__(releases)
+
+        def expired(self):
+            return False
+
+    @staticmethod
+    def bundle(running, chosen, package, targets, releases, requires, paid, remaining):
+        others = sorted(set(running) - set(chosen) - {package})
+        options = [[None] + [v for v in releases.get(other, ()) if v > running[other]]
+                   for other in others]
+        for target, picked in itertools.product(targets, itertools.product(*options)):
+            added = {other: v for other, v in zip(others, picked) if v is not None}
+            added[package] = target
+            cost = sum(moved[0] == "plain" or (moved, v) not in paid for moved, v in added.items())
+            if cost <= remaining and holds_after(running, {**chosen, **added}, requires):
+                return added
+        return None
+
+
+class SharedProofs(RandomRequirements):
+    """The same random fleets with the planner's own searches switched off, so that only the
+    rule-4 questions it puts to `deps.bundle` can fill the slots."""
+
+    def test_keep_every_rule(self):
+        self._asked(TriesEverything)
+
+    def test_keep_every_rule_where_requirements_are_tangled(self):
+        if planner.deps is None:
+            self.skipTest("deps.py comes with the service")
+        self._asked(planner.deps)
+
+    test_keep_every_rule_when_the_ranking_search_is_cut_short = None
+
+    def _asked(self, deps):
+        with mock.patch.object(planner, "deps", deps), \
+                mock.patch.object(planner, "PLAN_NODES", 0), \
+                mock.patch.object(planner, "FILL_NODES", 0):
+            for seed in range(1500):
+                with self.subTest(seed=seed):
+                    self._check(random.Random(seed), random_dependent_fleet, deps.Shared)
+
+
+class Deadline(RandomRequirements):
+    """A request out of time ranks no sets, and still keeps every rule."""
+
+    class Late(dict):
+        deadline = 0.0
+
+        def __init__(self, releases, requires):
+            super().__init__(releases)
+
+    def test_keep_every_rule(self):
+        with mock.patch.object(planner._Search, "completions",
+                               side_effect=AssertionError("ranked past the deadline")):
+            for seed in range(500):
+                with self.subTest(seed=seed):
+                    self._check(random.Random(seed), random_dependent_fleet, self.Late)
+
+    test_keep_every_rule_where_requirements_are_tangled = None
+    test_keep_every_rule_when_the_ranking_search_is_cut_short = None
+
+
+def random_dependent_fleet(rng):
+    """(day, slots, deployments, releases, advisories, fix_by, requires), small enough to
+    search exhaustively and dense in requirements."""
+    versions = [(1, minor, 0) for minor in range(rng.randint(2, 5))]
+    names = [ZLIB, LIBQ, ("plain", "api"), WREN, ("wren", "api"), HERON, ("heron", "api")]
+    names = rng.sample(names, rng.randint(2, 5))
+    releases = {pk: tuple(sorted(rng.sample(versions, rng.randint(1, len(versions)))))
+                for pk in names if rng.random() < 0.95}
+    requires = {}
+    density = rng.choice((0.15, 0.35, 0.7))
+    for pk in names:
+        peers = [other for other in names if other != pk and other[0] == pk[0]]
+        for version in versions:
+            if peers and rng.random() < density:
+                wanted = []
+                for other in rng.sample(peers, rng.randint(1, len(peers))):
+                    low, high = sorted(rng.sample(versions, 2))
+                    wanted.append((other, rng.choice((low, None)), rng.choice((high, None))))
+                requires[pk, version] = tuple(wanted)
+    advisories = {}
+    for number in range(rng.randint(1, 8)):
+        low, high = sorted(rng.sample(versions, 2))
+        advisories[f"A{number}"] = advisory(
+            rng.choice(names), (rng.choice((low, None)), rng.choice((high, None))),
+            severity=rng.randint(0, 100), likelihood=rng.randint(0, 1000),
+            exploited_day=rng.choice((None, 0)))
+    day, slots = rng.randint(0, 30), rng.randint(0, 9)
+    deployments = {}
+    for number in range(rng.randint(1, 7)):
+        deployments[f"d{number}"] = deployment(
+            {pk: rng.choice(versions) for pk in names if rng.random() < 0.85},
+            criticality=rng.randint(1, 5),
+            windows=tuple(sorted(rng.sample(range(7), rng.randint(3, 7)))))
+    fix_by = {key: rng.randint(0, 60) for key in open_exposures(deployments, advisories)}
+    return day, slots, deployments, releases, advisories, fix_by, requires
+
+
+def random_tangled_fleet(rng):
+    """Like `random_dependent_fleet`, with more packages in one ecosystem, requirements that
+    mostly ask for "about as new as me", and more slots."""
+    versions = [(1, minor, 0) for minor in range(rng.randint(3, 6))]
+    ecosystems = rng.choice((("plain",), ("wren",), ("plain", "wren")))
+    names = [(rng.choice(ecosystems), f"p{number}") for number in range(rng.randint(3, 6))]
+    releases = {pk: tuple(sorted(rng.sample(versions, rng.randint(1, len(versions)))))
+                for pk in names}
+    requires = {}
+    density = rng.choice((0.3, 0.6, 1.0))
+    for pk in names:
+        peers = [other for other in names if other != pk and other[0] == pk[0]]
+        for index, version in enumerate(versions):
+            if not peers or rng.random() >= density:
+                continue
+            wanted = []
+            for other in rng.sample(peers, rng.randint(1, min(2, len(peers)))):
+                if rng.random() < 0.5:
+                    low = versions[max(0, index - rng.randint(0, 1))]
+                    high = rng.choice((None, versions[min(len(versions) - 1,
+                                                          index + rng.randint(1, 3))]))
+                    if high is not None and high <= low:
+                        high = None
+                else:
+                    low, high = sorted(rng.sample(versions, 2))
+                    low, high = rng.choice((low, None)), rng.choice((high, None))
+                wanted.append((other, low, high))
+            requires[pk, version] = tuple(wanted)
+    advisories = {}
+    for number in range(rng.randint(2, 12)):
+        low, high = sorted(rng.sample(versions, 2))
+        advisories[f"A{number}"] = advisory(
+            rng.choice(names), (rng.choice((low, None)), rng.choice((high, None))),
+            severity=rng.randint(0, 100), likelihood=rng.randint(0, 1000),
+            exploited_day=rng.choice((None, 0)))
+    day, slots = rng.randint(0, 30), rng.randint(0, 14)
+    old = rng.random() < 0.5
+    deployments = {}
+    for number in range(rng.randint(1, 10)):
+        deployments[f"d{number}"] = deployment(
+            {pk: rng.choice(versions[:2] if old else versions)
+             for pk in names if rng.random() < 0.9},
+            criticality=rng.randint(1, 5))
+    fix_by = {key: rng.randint(0, 60) for key in open_exposures(deployments, advisories)}
+    return day, slots, deployments, releases, advisories, fix_by, requires
+
+
+class HashSeeds(unittest.TestCase):
+    def test_the_plan_does_not_depend_on_the_hash_seed(self):
+        script = ("import random, test_planner as t\n"
+                  "for seed in range(400):\n"
+                  "    print(t.plan(*t.random_dependent_fleet(random.Random(seed))))\n")
+        here = os.path.dirname(os.path.abspath(__file__))
+        said = {subprocess.run([sys.executable, "-c", script], cwd=here, check=True,
+                               capture_output=True, text=True,
+                               env={**os.environ, "PYTHONHASHSEED": seed,
+                                    "PYTHONDONTWRITEBYTECODE": "1"}).stdout
+                for seed in ("1", "2", "3")}
+        self.assertEqual(len(said), 1)
 
 
 if __name__ == "__main__":
