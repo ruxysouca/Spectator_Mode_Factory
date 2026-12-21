@@ -8,6 +8,7 @@ import os
 import random
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -603,13 +604,12 @@ class SharedProofs(RandomRequirements):
 
 
 class Deadline(RandomRequirements):
-    """A request out of time ranks no sets, and still keeps every rule."""
+    """A request just past its time for ranking ranks no sets, and still keeps every rule."""
 
     class Late(dict):
-        deadline = 0.0
-
         def __init__(self, releases, requires):
             super().__init__(releases)
+            self.deadline = time.monotonic() - planner.RANK_GRACE - 0.001
 
     def test_keep_every_rule(self):
         with mock.patch.object(planner._Search, "completions",
@@ -618,8 +618,36 @@ class Deadline(RandomRequirements):
                 with self.subTest(seed=seed):
                     self._check(random.Random(seed), random_dependent_fleet, self.Late)
 
+    def test_long_past_it_the_plan_still_keeps_rule_three(self):
+        requires = {(API, N1): (need(LIBZ, N1, N2),), (API, N2): (need(LIBZ, N2),)}
+        fleet = {f"d{i}": deployment({API: N1, LIBZ: N1}) for i in range(20)}
+        releases = self.Late({API: (N1, N2), LIBZ: (N1, N2)}, requires)
+        releases.deadline = 0.0
+        got = run(fleet, releases, {"A1": advisory(LIBZ, (None, N2))}, requires=requires,
+                  slots=40)
+        for deployment_id, dep in fleet.items():
+            moves = {u.package: u.version for u in got if u.deployment_id == deployment_id}
+            self.assertTrue(holds_after(dep.packages, moves, requires))
+        self.assertLessEqual(slots_taken(got), 40)
+
     test_keep_every_rule_where_requirements_are_tangled = None
     test_keep_every_rule_when_the_ranking_search_is_cut_short = None
+
+
+class CostBound(unittest.TestCase):
+    """A set that cannot fit is ruled out without searching for it: here every move drags a
+    whole chain of pinned packages along."""
+
+    def test_a_pinned_chain_needs_as_many_slots_as_it_is_long(self):
+        names = [("plain", f"p{i:02}") for i in range(12)]
+        requires = {(names[i], v): tuple((q, v, (v[0] + 1, 0)) for q in names[i + 1:i + 4])
+                    for i in range(11) for v in (N1, N2)}
+        releases = {name: (N1, N2) for name in names}
+        fleet = {f"d{i}": deployment({name: N1 for name in names}) for i in range(3)}
+        advisories = {f"A{i}": advisory(name, (None, N2)) for i, name in enumerate(names)}
+        for slots, moved in ((11, 0), (12, 12), (25, 24), (36, 36)):
+            got = run(fleet, releases, advisories, requires=requires, slots=slots)
+            self.assertEqual(len(got), moved, slots)
 
 
 def random_dependent_fleet(rng):

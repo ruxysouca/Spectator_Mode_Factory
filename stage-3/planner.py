@@ -1,5 +1,5 @@
 """Patch planner (DESIGN.md, "Ownership and interface"). Pure: no I/O, no input changed. The same input gives the
-same plan; only a request that is running out of time ranks less (see RANK_MARGIN).
+same plan; only a request that is running out of time searches less (see RANK_GRACE).
 
 A package is keyed (ecosystem, name) and a version is any key that orders the versions of its
 package, equal exactly for the same version. The caller leaves out deployments that are frozen
@@ -48,7 +48,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush, heappushpop
 from itertools import accumulate
-from operator import sub
+from operator import or_, sub
 
 try:
     import deps                     # the service's bundle search and its per-request memo
@@ -106,9 +106,12 @@ RANK_NODES = 40             # per target
 PLAN_NODES = 15_000         # per plan, while ranking
 PLAN_ARCS = 4_000           # requirement pairs set up per plan, while ranking
 FILL_NODES = 2_000          # per target, when a slot is free
-# The service gives a plan request a deadline (`releases.deadline`, a time.monotonic() value).
-# Ranking sets stops this long before it, to leave time for filling slots and for the check.
-RANK_MARGIN = 0.15
+# The service gives a plan request a deadline (`releases.deadline`, a time.monotonic() value):
+# until then it can prove rule 4. A plan that ranks sets a little past it is still accepted, so
+# ranking stops RANK_GRACE after it and filling slots FILL_GRACE after it, with what it has.
+RANK_GRACE = 0.05
+FILL_GRACE = 0.25
+NEVER = 1 << 30             # more slots than any plan has
 
 _EXPLOITED = 10             # spec §11
 _OVERDUE = 5                # spec §11
@@ -169,6 +172,7 @@ class _Package:
                               else self.ahead[-1] | names)
         self.ahead.reverse()
         self.effects: dict[tuple, tuple] = {}               # see effect()
+        self.wants: dict[P, list] | None = None             # see asks()
         self.table: dict[str, list[int]] = {}               # advisory -> weight by late_from
         self.shared: dict[tuple, tuple[list[int], list[int]]] = {}  # see _outlook
         self.spans: dict[str, list[tuple[int, int]]] = {}   # advisory -> targets it covers
@@ -190,6 +194,16 @@ class _Package:
                 covering[end] -= 1
         self.clean = [not count for count in accumulate(covering[:-1])]  # in no range at all
         self.depth = sum(map(len, self.spans.values())) // max(len(members), 1) + 1  # ranges each
+
+    def asks(self, required: P) -> list:
+        """(t + 1, low, high) for every range that targets[t] asks of `required`."""
+        wants = self.wants
+        if wants is None:
+            wants = self.wants = {}
+            for value, needs in enumerate(self.needs, 1):
+                for name, low, high in needs:
+                    wants.setdefault(name, []).append((value, low, high))
+        return wants.get(required, [])
 
     def _covered(self, advisory: Advisory) -> list[tuple[int, int]]:
         """Disjoint half-open index spans of the targets inside any of the ranges."""
@@ -354,15 +368,11 @@ class _Link:
         self.required = required
         self.targets = wanted.targets
         self.every = ((1 << len(self.targets)) - 1) << 1        # every target of `required`
-        self.ranges: list[tuple[int, V | None, V | None]] = []  # (holder value, low, high)
-        rows = [0]                      # holder value -> values of `required` it moves with
-        for a, needs in enumerate(holder.needs, 1):
-            row = self.every
-            for name, low, high in needs:
-                if name == required:
-                    row &= self.run(low, high)
-                    self.ranges.append((a, low, high))
-            rows.append(row)
+        self.ranges = holder.asks(required)                     # (holder value, low, high)
+        # holder value -> values of `required` it moves with
+        rows = [0] + [self.every] * len(holder.needs)
+        for a, low, high in self.ranges:
+            rows[a] &= self.run(low, high)
         self.rows = rows
         # The same seen from `required`: holder values enter and leave as their runs do.
         size = len(self.targets) + 2
@@ -377,8 +387,11 @@ class _Link:
             column = (column | enter[b]) & ~leave[b]
             columns.append(column)
         self.columns = columns          # value of `required` -> holder moves that accept it
+        self.row_tails = _tails(rows)
+        self.column_tails = _tails(columns)
         self.down: dict[int, int] = {0: 0}      # holder moves -> union of their rows
         self.up: dict[int, int] = {0: 0}        # targets of `required` -> union of columns
+        self.edges: list | None = None          # see accepts()
         self.accepted: dict[V, int] = {}
         self.stayed: dict[Needs, int] = {}
 
@@ -391,12 +404,41 @@ class _Link:
         """The holder moves that leave `required` at `version`."""
         found = self.accepted.get(version)
         if found is None:
-            found = ((1 << len(self.rows)) - 1) & ~1
-            for a, low, high in self.ranges:
-                if not _within(version, low, high):
-                    found &= ~(1 << a)
+            if self.edges is None:
+                self._sweep()
+            found = self.within[bisect_right(self.edges, version)]
             self.accepted[version] = found
         return found
+
+    def _sweep(self) -> None:
+        """For each stretch of versions of `required` between the edges of the ranges, the
+        holder moves whose ranges all cover it."""
+        unbounded = ((1 << len(self.rows)) - 1) & ~1            # moves that ask nothing
+        spans: dict[int, tuple] = {}
+        for a, low, high in self.ranges:
+            if a in spans:                                      # both of two ranges
+                first, last = spans[a]
+                low = first if low is None or (first is not None and first > low) else low
+                high = last if high is None or (last is not None and last < high) else high
+            spans[a] = low, high
+        enter: dict = {}
+        leave: dict = {}
+        for a, (low, high) in spans.items():
+            unbounded &= ~(1 << a)
+            if low is not None and high is not None and low >= high:
+                continue
+            if low is None:
+                unbounded |= 1 << a             # in until `high`
+            else:
+                enter[low] = enter.get(low, 0) | 1 << a
+            if high is not None:
+                leave[high] = leave.get(high, 0) | 1 << a
+        self.edges = sorted(enter.keys() | leave.keys())
+        current = unbounded
+        self.within = [current]
+        for edge in self.edges:
+            current = (current | enter.get(edge, 0)) & ~leave.get(edge, 0)
+            self.within.append(current)
 
     def stay(self, needs: Needs) -> int:
         """The values of `required` for a holder that stays on a release asking `needs`:
@@ -411,8 +453,17 @@ class _Link:
         return found
 
 
-def _union(masks: list[int], chosen: int) -> int:
+def _tails(masks: list[int]) -> list[int]:
+    """The union of the masks from each position on."""
+    return list(accumulate(reversed(masks), or_))[::-1]
+
+
+def _union(masks: list[int], tails: list[int], chosen: int) -> int:
     """The union of the masks at the positions set in `chosen`."""
+    if not chosen:
+        return 0
+    if chosen + (chosen & -chosen) == 1 << len(masks):          # all from one position on
+        return tails[(chosen & -chosen).bit_length() - 1]
     found = 0
     while chosen:
         low = chosen & -chosen
@@ -457,6 +508,43 @@ class _Config:
                 self.touching[m].append(arc)
         self.solved: dict[tuple, tuple] = {}
         self.narrow(self.domains, range(len(self.names)))
+        self.forced = self._forced()
+
+    def _forced(self) -> list[int]:
+        """For each variable, the variables that have to move when it does (itself included),
+        following requirements that no single move and stay can meet, as a bit mask."""
+        implies = [0] * len(self.names)
+        for holder, required, _, stayed, accept in self.arcs:
+            if not self.domains[holder] & ~1 & accept:
+                implies[holder] |= 1 << required
+            if not self.domains[required] & ~1 & stayed:
+                implies[required] |= 1 << holder
+        forced = []
+        for n in range(len(self.names)):
+            seen, rest = 1 << n, implies[n]
+            while rest & ~seen:
+                low = rest & ~seen & -(rest & ~seen)
+                seen |= low
+                rest |= implies[low.bit_length() - 1]
+            forced.append(seen)
+        return forced
+
+    def least(self, n: int, fixed, free_mask: list) -> int:
+        """At least this many new slots go into any set that moves variable `n` besides the
+        `fixed` ones; NEVER when there is no such set. A set that cannot fit is not worth a
+        search."""
+        rest, count, domains = self.forced[n], 0, self.domains
+        while rest:
+            low = rest & -rest
+            rest ^= low
+            m = low.bit_length() - 1
+            if m in fixed:
+                continue
+            if not domains[m] & ~1:
+                return NEVER                # it would have to move and has nowhere to go
+            if not domains[m] & free_mask[m] & ~1:
+                count += 1
+        return count
 
     def narrow(self, domains: list[int], changed) -> bool:
         """Drop every value without a partner across some requirement; False when a package
@@ -469,7 +557,7 @@ class _Config:
                 moves = mine & ~1
                 support = link.down.get(moves)
                 if support is None:
-                    support = link.down[moves] = _union(link.rows, moves)
+                    support = link.down[moves] = _union(link.rows, link.row_tails, moves)
                 if mine & accept:
                     support |= 1
                 if mine & 1:
@@ -481,7 +569,7 @@ class _Config:
                 targets = theirs & ~1
                 keep = link.up.get(targets)
                 if keep is None:
-                    keep = link.up[targets] = _union(link.columns, targets)
+                    keep = link.up[targets] = _union(link.columns, link.column_tails, targets)
                 if theirs & 1:
                     keep |= accept
                 if theirs & stayed:
@@ -689,8 +777,11 @@ class _Search:
         self.shared: dict[tuple, list] = {}     # (package, target) -> [(alike, value)]
         # A set of slot keys is a tuple in the order of its packages; `using` holds its sets in
         # the order they were first queued. Neither depends on the interpreter's hash seed.
-        self.sets: dict[tuple, list] = {}       # slot keys -> [(unit, stamp, moves, value)]
+        self.sets: dict[tuple, list] = {}       # slot keys -> [(unit, stamp, moves, value, order)]
         self.using: dict[tuple, dict] = {}      # slot key -> sets that need it
+        self.frozen: dict[tuple, frozenset] = {}    # the same keys, for set arithmetic
+        self.version = 0                        # changes when a choice is made
+        self.known: dict[tuple, tuple] = {}     # keys -> (version, worth)
         self.nodes = PLAN_NODES
         self.arcs = PLAN_ARCS
         self.ranked: dict[tuple, list] = {}
@@ -699,21 +790,24 @@ class _Search:
         """(unit, its moves) that paying `keys` would let through: every queued set of
         upgrades that then costs nothing more, the best compatible ones for each unit."""
         paid, found = self.draft.paid, {}
-        candidates = dict.fromkeys(other for key in keys for other in self.using.get(key, ()))
+        candidates: dict = {}
+        for key in keys:
+            candidates.update(self.using.get(key, {}))
+        wanted = self.frozen.get(keys) or frozenset(keys)
         for other in candidates:
-            if all(key in keys or key in paid for key in other):
-                for unit, stamp, add, value in self.sets[other]:
+            if wanted.issuperset(self.frozen[other].difference(paid)):
+                for unit, stamp, add, value, order in self.sets[other]:
                     if stamp == unit.stamp and value > 0:
-                        found.setdefault(unit, []).append((value, add))
+                        found.setdefault(unit, []).append((-value, order, add))
         chosen = []
         for unit in sorted(found, key=lambda u: u.deployment_id):
             moved: dict = {}
-            for value, add in sorted(found[unit], key=lambda f: (-f[0], sorted(f[1].items()))):
+            for negated, _, add in sorted(found[unit], key=lambda f: f[:2]):
                 # Each set was found on its own; two go together only if rule 3 still holds.
                 if moved.keys().isdisjoint(add) and (
                         not moved or unit.config.allows({**unit.chosen, **moved, **add})):
                     moved.update(add)
-                    chosen.append((unit, add, value))
+                    chosen.append((unit, add, -negated))
         return chosen
 
     def worth(self, item: tuple) -> tuple[float, int]:
@@ -723,12 +817,17 @@ class _Search:
             _, deployment_id, package, _, value = item
             return (0.0, 1) if (deployment_id, package) in draft.single else (value, 1)
         keys = item[1]
+        known = self.known.get(keys)
+        if known is not None and known[0] == self.version:
+            return known[1]
         total = sum(value for _, _, value in self.takers(keys))
         for key in keys:
             for alike, value in self.shared.get(key, ()):
                 if value > alike.gain:
                     total += alike.mass * (value - alike.gain)
-        return total, sum(key not in draft.paid for key in keys)
+        found = total, sum(key not in draft.paid for key in keys)
+        self.known[keys] = self.version, found
+        return found
 
     def push(self, item: tuple) -> None:
         if item[0] and sum(key not in self.draft.paid for key in item[1]) > self.draft.free:
@@ -760,7 +859,11 @@ class _Search:
                 options.append((direct, target))
         options.sort(reverse=True)
         free_mask = unit.free_mask(self.draft)
+        if config.least(n, fixed, free_mask) > self.draft.free:
+            return found
         for _, target in options[:RANK_TARGETS]:
+            if self.late():
+                break
             solution, left, _ = config.solve(fixed, (n, target + 1), free_mask, self.draft.free,
                                              RANK_NODES)
             self.nodes -= RANK_NODES - left + 1
@@ -795,9 +898,10 @@ class _Search:
                 riders = self.sets.get(keys)
                 if riders is None:
                     riders = self.sets[keys] = []
+                    self.frozen[keys] = frozenset(keys)
                     for key in keys:
                         self.using.setdefault(key, {})[keys] = None
-                riders.append((unit, unit.stamp, add, value))
+                riders.append((unit, unit.stamp, add, value, sorted(add.items())))
                 queued[keys] = None
         return queued
 
@@ -811,7 +915,7 @@ class _Search:
 
     def run(self) -> None:
         draft, queue = self.draft, self.queue
-        while queue:
+        while queue and not self.late():
             _, _, item = heappop(queue)
             worth, slots = self.worth(item)
             if worth <= 0 or slots > draft.free:
@@ -823,6 +927,7 @@ class _Search:
                 continue
             if item[0] == 0:
                 draft.add_single(item[1], item[2], item[3])
+                self.version += 1
                 continue
             keys = item[1]
             takers = self.takers(keys)
@@ -835,6 +940,7 @@ class _Search:
             for unit, add, _ in takers:
                 new += self.take(unit, add)
                 moved[unit] = None
+            self.version += 1
             stale = {}
             for key in new:
                 if key in self.shared:
@@ -847,10 +953,11 @@ class _Search:
 
 
 def _choose(draft: _Draft, packages: dict, singles: list[tuple], groups: list[_Alike],
-            units: list[_Unit], stop: float | None) -> None:
+            units: list[_Unit], deadline: float | None) -> None:
     """Choose what takes the slots. `singles` are (-value, deployment, package, version) for
     plain upgrades, `groups` the shared pairs, `units` the tied deployments."""
-    search = _Search(draft, packages, stop)
+    search = _Search(draft, packages, None if deadline is None else deadline + RANK_GRACE)
+    end = None if deadline is None else deadline + FILL_GRACE
     for alike in groups:
         for target, value in reversed(alike.scores):        # equal worth: the newer first
             if value > 0:
@@ -862,6 +969,8 @@ def _choose(draft: _Draft, packages: dict, singles: list[tuple], groups: list[_A
     for unit in sorted(units, key=lambda u: (-u.ceiling, u.deployment_id)):
         queued.update(search.offer(unit))
     for keys in queued:
+        if search.late():
+            break
         search.push((1, keys))
     search.run()
 
@@ -889,43 +998,52 @@ def _choose(draft: _Draft, packages: dict, singles: list[tuple], groups: list[_A
 
     # Sets of upgrades: taking one can make room for another (a shared release now paid, a
     # requirement now met), so look again until nothing more fits.
-    open_pairs = [(unit, package) for unit in units for package in sorted(unit.held)]
+    open_units = [(unit, sorted(unit.held)) for unit in units if unit.held]
     failed: set = set()
     progress = True
     while progress and draft.free > 0:
         progress = False
-        for unit, package in open_pairs:
-            if draft.free <= 0:
+        for unit, names in open_units:
+            if draft.free <= 0 or (end is not None and time.monotonic() > end):
+                progress = False
                 break
-            if package in unit.chosen:
-                continue
-            if unit.config is None:
-                unit.config = unit.build()
-            config = unit.config
-            closing, _, _ = packages[package].effect(unit.held[package])
-            n = config.index[package]
-            domain = config.domains[n]
-            fixed = unit.fixed()
-            decided = tuple(sorted(fixed.items()))
-            free_mask = None
-            for target in reversed(closing):
-                a = target + 1
-                if not domain >> a & 1:
+            fixed = None                    # read again after every change
+            for package in names:
+                if package in unit.chosen:
                     continue
-                never = (id(config), decided, n, a)
-                not_now = (never, len(draft.paid))
-                if never in failed or not_now in failed:
-                    continue
-                if free_mask is None:
+                if draft.free <= 0:
+                    break
+                if fixed is None:
+                    if unit.config is None:
+                        unit.config = unit.build()
+                    config = unit.config
+                    fixed = unit.fixed()
+                    decided = tuple(sorted(fixed.items()))
                     free_mask = unit.free_mask(draft)
-                solution, _, cut = config.solve(fixed, (n, a), free_mask, draft.free, FILL_NODES)
-                if solution is not None:
-                    add = unit.moves(solution)
-                    if sum(unit.key(p, t) not in draft.paid for p, t in add.items()) <= draft.free:
-                        search.take(unit, add)
-                        progress = True
-                        break
-                failed.add(not_now if cut else never)
+                n = config.index[package]
+                if config.least(n, fixed, free_mask) > draft.free:
+                    continue
+                domain = config.domains[n]
+                closing, _, _ = packages[package].effect(unit.held[package])
+                for target in reversed(closing):
+                    a = target + 1
+                    if not domain >> a & 1:
+                        continue
+                    never = (id(config), decided, n, a)
+                    not_now = (never, len(draft.paid))
+                    if never in failed or not_now in failed:
+                        continue
+                    solution, _, cut = config.solve(fixed, (n, a), free_mask, draft.free,
+                                                    FILL_NODES)
+                    if solution is not None:
+                        add = unit.moves(solution)
+                        cost = sum(unit.key(p, t) not in draft.paid for p, t in add.items())
+                        if cost <= draft.free:
+                            search.take(unit, add)
+                            progress = True
+                            fixed = None
+                            break
+                    failed.add(not_now if cut else never)
 
 
 def plan(day: int, slots: int, deployments: dict[str, Deployment],
@@ -1088,9 +1206,7 @@ def plan(day: int, slots: int, deployments: dict[str, Deployment],
                 alike.mass += deployment.criticality * factors[deployment_id]
 
     draft = _Draft(slots)
-    deadline = getattr(releases, "deadline", None)
-    _choose(draft, packages, singles, groups, units,
-            None if deadline is None else deadline - RANK_MARGIN)
+    _choose(draft, packages, singles, groups, units, getattr(releases, "deadline", None))
 
     upgrades = [Upgrade(deployment_id, package, version)
                 for (deployment_id, package), version in draft.single.items()]
@@ -1101,16 +1217,16 @@ def plan(day: int, slots: int, deployments: dict[str, Deployment],
                  for unit in units for package, target in sorted(unit.chosen.items())]
     upgrades += _ride_along(deployments, patchable, packages, draft, requires, upgrades)
     if tied and deps is not None and isinstance(releases, deps.Shared):
-        upgrades += _close_gaps(slots, deployments, releases, advisories, fix_by, requires, tied,
-                                upgrades)
+        upgrades += _close_gaps(slots, deployments, releases, advisories, fix_by, requires,
+                                units, upgrades)
     return upgrades
 
 
 def _close_gaps(slots: int, deployments: dict[str, Deployment], releases, advisories: dict,
-                fix_by: dict, requires: dict, tied: dict[str, set],
+                fix_by: dict, requires: dict, units: list[_Unit],
                 upgrades: list[Upgrade]) -> list[Upgrade]:
     """While a slot is free, ask `deps.bundle` about every open pair of a tied deployment left
-    out of the plan, as the service's check will, and add what it finds. `tied` has only
+    out of the plan, as the service's check will, and add what it finds. `units` holds only
     deployments that may be patched today. A search that gives up says nothing: the pair is
     left to the check."""
     chosen: dict[str, dict] = {}
@@ -1123,20 +1239,28 @@ def _close_gaps(slots: int, deployments: dict[str, Deployment], releases, adviso
         else:
             paid.add((upgrade.package, upgrade.version))
     found: list[Upgrade] = []
+    tied = {unit.deployment_id: unit for unit in units}
     # Deployments that run the same versions get the same answers, so each question is put once.
     inventories: dict[str, tuple] = {}
     refused: set = set()                # asked and answered "no set", since the last addition
     for count, (deployment_id, advisory_id) in enumerate(fix_by):
-        if taken + len(paid) >= slots or (count & 255 == 0 and releases.expired()):
+        if taken + len(paid) >= slots or (count & 63 == 0 and releases.expired()):
             break
-        wanted = tied.get(deployment_id)
-        if not wanted:
+        unit = tied.get(deployment_id)
+        if unit is None:
             continue
         advisory = advisories[advisory_id]
         package = advisory.package
         mine = chosen.get(deployment_id, {})
-        if package not in wanted or package in mine:
+        config = unit.config
+        if package not in unit.held or package in mine:
             continue
+        if config is not None:          # a set that needs more slots than are left is no set
+            moved = {config.index[other] for other in mine if other in config.index}
+            # Only a plain package is sure to take a slot: a shared release may be paid.
+            free_mask = [0 if other[0] == PLAIN else -1 for other in config.names]
+            if config.least(config.index[package], moved, free_mask) > slots - taken - len(paid):
+                continue
         running = deployments[deployment_id].packages
         targets = tuple(version for version in releases.get(package, ())
                         if version > running[package]
