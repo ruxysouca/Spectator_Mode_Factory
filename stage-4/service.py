@@ -8,6 +8,7 @@ idempotency record are committed in a single transaction before `handle` returns
 from __future__ import annotations
 
 import bisect
+import functools
 import hashlib
 import json
 import sys
@@ -49,6 +50,11 @@ MIN_FILL_SECONDS = 0.02
 QUEUED_FILL_SECONDS = 0.008              # the fill of a request that waited its budget out in the queue
 GIVE_UP_FILL_SECONDS = 0.08              # the fill of a plan whose rule 4 proof was given up
 PROOF_UNTIL = 0.75                      # the longest a request goes on proving rule 4 (seconds after it arrived)
+
+
+@functools.lru_cache(maxsize=65536)
+def _planned_key(ecosystem, text):
+    return parse(ecosystem, text)
 
 
 class HttpError(Exception):
@@ -744,6 +750,37 @@ class Service:
             releases[pk] = tuple(k for k in keys if k not in gone) if gone else tuple(keys)
         return Shared(releases, state.req, deadline)
 
+    def _unreported(self, day) -> set:
+        """The deployments whose last planned upgrades, from the plans of days `day - 7` to
+        `day - 1`, have not been carried out: the latest plan in that window that lists the
+        deployment names packages that are all still installed, in the latest scan, at a version
+        strictly older (by the ecosystem's order) than planned. A package that is missing, or
+        at the planned version or a newer one, disqualifies the deployment. Computed from the
+        stored plans and the scans only, so it is the same after a restart or an import. The
+        planner uses it to rank only."""
+        state = self.state
+        latest: dict = {}
+        for when in range(max(day - 7, 0), day):
+            plan = state.plans.get(when)
+            if plan is None:
+                continue
+            listed: dict = {}
+            for dep_id, ecosystem, package, text in plan[1]:
+                listed.setdefault(dep_id, []).append((ecosystem, package, text))
+            latest.update(listed)          # a later plan replaces the deployment's earlier one
+        out = set()
+        for dep_id, packages in latest.items():
+            dep = state.deps.get(dep_id)
+            if dep is None:
+                continue
+            for ecosystem, package, text in packages:
+                held = dep.pkgs.get((ecosystem, package))
+                if held is None or not held[1] < _planned_key(ecosystem, text):
+                    break
+            else:
+                out.add(dep_id)
+        return out
+
     def _planner_inputs(self, mod, day, shared):
         """The planner's view of the state on `day`: deployments frozen on that day, and their
         fix_by pairs, are left out; yanked releases are not offered."""
@@ -788,6 +825,7 @@ class Service:
         now = time.monotonic()
         started = min(now, self.arrived) if self.arrived is not None else now
         shared = self._shared(started + PLAN_SECONDS)
+        shared.unreported = self._unreported(day)
         if now > started + PLAN_SECONDS:
             # the request waited out its budget in the queue: a short fill may reach every slot
             filled = self._fill(day, slots, [], started, QUEUED_FILL_SECONDS)
