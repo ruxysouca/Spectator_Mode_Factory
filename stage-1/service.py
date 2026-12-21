@@ -499,8 +499,7 @@ class Service:
         releases = {p: tuple(v) for p, v in state.rel_sorted.items()}
         advisories = {i: mod.Advisory(a.package, a.ranges_t, a.severity, a.likelihood,
                                       a.exploited_day) for i, a in state.advs.items()}
-        fix_by = {k: e.fix_by for k, e in state.exp.items()}
-        return deployments, releases, advisories, fix_by
+        return deployments, releases, advisories, state.fix_by   # read-only for the planner
 
     def _run_planner(self, mod, day, slots):
         deployments, releases, advisories, fix_by = self._planner_inputs(mod)

@@ -19,6 +19,12 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 256
     allow_reuse_address = True
 
+    def handle_error(self, request, client_address):
+        """A client that hangs up mid-request is routine; anything else is worth a trace."""
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
 
 def header_text(value):
     """http.server decodes header bytes as Latin-1; recover the UTF-8 text a client sent so a
