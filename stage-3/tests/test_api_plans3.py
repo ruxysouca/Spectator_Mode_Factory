@@ -202,7 +202,7 @@ class Plans(unittest.TestCase):
         self.bundle_world()
         shared = self.svc._shared(0.0)                    # expired
         self.assertTrue(shared.expired())
-        self.assertIsNone(self.svc._can_add(0, 3, {}, set(), shared))
+        self.assertEqual(self.svc._witness(0, 3, {}, set(), shared), ("unknown", None))
         self.assertIsNone(self.svc._verify_plan(0, 3, [], shared))
         # given time, the same question has a witness (so the empty plan is wrong)
         self.assertIs(self.svc._verify_plan(0, 3, [], self.svc._shared(None)), False)
@@ -222,7 +222,7 @@ class Plans(unittest.TestCase):
         self.assertIsInstance(seen[0], service_mod.Shared)
         self.assertGreaterEqual(seen[0].misses, 1)
 
-    def test_a_request_that_waited_out_its_budget_in_the_queue_gets_a_cheap_valid_plan(self):
+    def test_a_queued_request_fills_every_slot_cheaply_or_searches_on(self):
         self.bundle_world()
         self.release("other", "1.0.0")
         self.release("other", "2.0.0")
@@ -231,16 +231,33 @@ class Plans(unittest.TestCase):
         service_mod._planner = self.planner(lambda *a: asked.append(1) or [])
         self.svc.arrived = service_mod.time.monotonic() - 5.0        # it queued for 5 s
         try:
+            # one slot: the short fill takes it (rule 4 holds for a full plan), nothing is searched
+            made = self.svc._make_plan(0, 1)
+            self.assertEqual((asked, made), ([], [("d1", pk("other"), key("2.0.0"))]))
+            # three slots: the fill cannot reach them, so the search runs and finds the set that
+            # closes the exposure; an underfilled answer would break rule 4
             made = self.svc._make_plan(0, 3)
         finally:
             self.svc.arrived = None
-        self.assertEqual(asked, [])                                   # no search was started
-        self.assertEqual(made, [("d1", pk("other"), key("2.0.0"))])  # what rule 3 allows, cheaply
-        # through the front door: the clock starts when the request arrives, not at the lock
+        self.assertEqual(len(asked), 1)
+        self.assertEqual({(p, k) for _, p, k in made},
+                         {(pk("libz"), key("1.1.0")), (pk("api"), key("2.0.0")), (pk("worker"), key("2.0.0"))})
         self.assertEqual(self.svc.arrived, None)
-        service_mod._planner = self.saved
-        self.assertEqual({(u["package"], u["version"]) for u in self.plan(0, 3)},
-                         {("libz", "1.1.0"), ("api", "2.0.0"), ("worker", "2.0.0")})   # idle: in full
+
+    def test_a_timeout_never_leaves_a_joint_set_unused(self):
+        self.bundle_world()
+        service_mod._planner = self.planner(lambda *a: [])
+        saved = service_mod.PLAN_SECONDS
+        service_mod.PLAN_SECONDS = -1.0                  # every proof starts past its deadline
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                made = self.svc._make_plan(0, 3)
+                nothing = self.svc._make_plan(0, 2)      # two slots: no set fits, empty is right
+        finally:
+            service_mod.PLAN_SECONDS = saved
+        self.assertEqual({(p, k) for _, p, k in made},
+                         {(pk("libz"), key("1.1.0")), (pk("api"), key("2.0.0")), (pk("worker"), key("2.0.0"))})
+        self.assertEqual(nothing, [])
 
     def test_shared_free_targets_cost_nothing_at_capacity(self):
         self.bundle_world()

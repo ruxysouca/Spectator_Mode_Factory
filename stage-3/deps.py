@@ -13,7 +13,11 @@ nothing. `Rel` maps P to its ascending, not yanked release keys.
 """
 from __future__ import annotations
 
+import bisect
 import time
+
+
+ANY = 1 << 60                      # "for every budget", in a remembered answer
 
 
 class SearchLimit(RuntimeError):
@@ -36,6 +40,7 @@ class Shared(dict):
         self.requires = requires
         self.deadline = deadline
         self.memo: dict = {}
+        self.dead: dict = {}              # inventory and plan -> upgrade -> [(paid answers, budget)]
         self.hits = self.misses = 0
 
     def expired(self) -> bool:
@@ -117,7 +122,7 @@ class Context:
 
 
 def bundle(running: dict, chosen: dict, package, targets, releases: dict, requires: dict,
-           paid, remaining: int, limit: int = 20000, deadline=None):
+           paid, remaining: int, limit: int = 20000, deadline=None, any_set: bool = False):
     """The fewest further upgrades `{P: V}`, on top of `chosen` (upgrades already in the plan
     for this deployment, which stay as they are), that move `package` to one of `targets`
     (ascending newer releases) and leave rule 3's requirements holding; None when there is
@@ -133,7 +138,11 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
     equal questions from any caller (other deployments with the same inventory, the planner, the
     baseline, the service's check) cost one search. A "none" proven for `remaining` also holds
     for less; a found set holds for the `remaining` between its cost and the one it was found
-    for."""
+    for.
+
+    With `any_set` the answer is any such set (not the smallest, not the oldest versions): the
+    question rule 4 asks. That is one pass of the search instead of the deepening that finds
+    the smallest, and a set found for some `remaining` answers every larger one too."""
     if package in chosen or package not in running:
         return None
     shared = releases if isinstance(releases, Shared) and releases.requires is requires else None
@@ -142,29 +151,59 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
     if deadline is not None and time.monotonic() > deadline:
         raise SearchLimit("past the deadline")
     memo_key = None
+    dead_for: dict = {}
     if shared is not None:
         memo_key = (tuple(sorted(running.items())), tuple(sorted(chosen.items())), package,
                     tuple(targets))
-        for foot, answer, cost_of, proved in shared.memo.get(memo_key, ()):
+        for foot, answer, cost_of, proved, smallest in shared.memo.get(memo_key, ()):
             if all((k in paid) == there for k, there in foot.items()):
                 if answer is None and remaining <= proved:
                     shared.hits += 1
                     return None
-                if answer is not None and cost_of <= remaining <= proved:
+                if answer is not None and (smallest or any_set) and cost_of <= remaining <= proved:
                     shared.hits += 1
                     return dict(answer)
         shared.misses += 1
+        dead_for = shared.dead.setdefault(memo_key[:2], {})
     touched: dict = {}                   # the (P, V) in paid questions the search asked
     base = {**running, **chosen}
     fixed = set(chosen)
     budget = [limit]
     failed: dict = {}          # state -> whether the failure was only for lack of depth
 
+    newer_of: dict = {}
+
     def newer(pk):
-        if pk not in running:
-            return ()
-        floor = running[pk]
-        return [v for v in releases.get(pk, ()) if v > floor]
+        found = newer_of.get(pk)
+        if found is None:
+            if pk not in running:
+                return ()
+            keys = releases.get(pk, ())
+            found = newer_of[pk] = list(keys[bisect.bisect_right(keys, running[pk]):]) \
+                if isinstance(keys, (list, tuple)) else [v for v in keys if v > running[pk]]
+        return found
+
+    order = {pk: i for i, pk in enumerate(base)}
+    incoming: dict = {}                  # requirements on a package from packages that stay
+    for src, key in running.items():
+        if src not in fixed:
+            for j, (dst, low, high) in enumerate(requires.get((src, key), ())):
+                incoming.setdefault(dst, []).append((order[src], j, src, low, high))
+
+    def violations(after, changed):
+        """What `_violations` finds, from the changed packages only, in the same order."""
+        found = []
+        for pk in changed:
+            key = after[pk]
+            for j, (dst, low, high) in enumerate(requires.get((pk, key), ())):
+                there = after.get(dst)
+                if there is None or not holds(there, low, high):
+                    found.append((order[pk], j, pk, dst, low, high))
+            for at, j, src, low, high in incoming.get(pk, ()):
+                if src not in changed and not holds(key, low, high):
+                    found.append((at, j, src, pk, low, high))
+        found.sort()
+        return [(src, dst, low, high) for _, _, src, dst, low, high in found]
 
     def cost(new) -> int:
         groups, total = set(), 0
@@ -179,11 +218,28 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
                     total += 1
         return total
 
+    def must_move(new: dict) -> int:
+        """A lower bound on the slots the upgrades `new` still need: the plain packages, other
+        than the changed ones, that a broken requirement forces to move (non-plain ones may be
+        paid already, so they count nothing)."""
+        changed = fixed | new.keys()
+        forced = set()
+        for src, dst, _, _ in violations({**base, **new}, changed):
+            pk = dst if src in changed else src
+            if pk not in changed and pk[0] == "plain":
+                forced.add(pk)
+        return len(forced)
+
     def search(new: dict, depth: int):
         """(solution or None, whether a deeper search could find more)."""
         state = (frozenset(new.items()), depth)
         if state in failed:
             return None, failed[state]
+        if dead_for:
+            for item in new.items():
+                for foot, upto in dead_for.get(item, ()):
+                    if remaining <= upto and all((k in paid) == there for k, there in foot.items()):
+                        return None, False      # no valid set within the budget holds this upgrade
         budget[0] -= 1
         if budget[0] < 0:
             raise SearchLimit(f"more than {limit} nodes")
@@ -191,7 +247,7 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
             raise SearchLimit("past the deadline")
         changed = fixed | new.keys()
         after = {**base, **new}
-        broken = _violations(after, changed, requires)
+        broken = violations(after, changed)
         if not broken:
             return dict(new), False
         deeper = False
@@ -234,26 +290,33 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
                 shared.memo.clear()
             entries = shared.memo[memo_key] = []
         price = cost(answer) if answer is not None else 0
-        for i, (foot, there, cost_of, proved) in enumerate(entries):
-            if foot == touched and (there is None) == (answer is None):
+        smallest = not any_set
+        upto = ANY if (any_set and answer is not None) else remaining
+        for i, (foot, there, cost_of, proved, was_smallest) in enumerate(entries):
+            if foot == touched and (there is None) == (answer is None) and was_smallest == smallest:
                 entries[i] = (foot, there if answer is None else answer, cost_of,
-                              max(proved, remaining))
+                              max(proved, upto), smallest)
                 return
         if len(entries) < Shared.PER_KEY:
-            entries.append((dict(touched), None if answer is None else dict(answer), price,
-                            remaining))
+            entries.append((dict(touched), None if answer is None else dict(answer), price, upto,
+                            smallest))
 
     free = len(running) - len(fixed & running.keys())
-    for depth in range(0, free):                  # further upgrades beyond the first one
+    for depth in (range(free - 1, free) if any_set else range(0, free)):
         deeper = False
         for target in targets:
             new = {package: target}
-            if cost(new) > remaining:
+            price = cost(new)
+            if price > remaining:
                 continue
+            if price + must_move(new) > remaining:
+                continue                      # the plain packages that must change cost one each
             found, more = search(new, depth)
             if found is not None:
                 remember(found)
                 return found
+            if any_set and not more and memo_key is not None:   # searched to the end: none holds it
+                dead_for.setdefault((package, target), []).append((dict(touched), remaining))
             deeper = deeper or more
         if not deeper:                            # every branch ended, none for want of depth
             break

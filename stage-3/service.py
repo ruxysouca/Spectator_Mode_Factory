@@ -45,6 +45,7 @@ FILL_SECONDS = 0.08                      # how long filling the slots of an unpr
 REQUEST_SECONDS = 0.45                   # a request's whole budget: past it a fill gets MIN_FILL only
 MIN_FILL_SECONDS = 0.02
 QUEUED_FILL_SECONDS = 0.008              # the fill of a request that waited its budget out in the queue
+PROOF_SECONDS = 15.0                     # the longest a request goes on proving rule 4 past its budget
 
 
 class HttpError(Exception):
@@ -658,25 +659,29 @@ class Service:
 
     def _make_plan(self, day, slots):
         """The plan of `day`: the planner's, when it passes the checks of rules 3 and 4; else the
-        baseline's. Every proof (`deps.bundle`) of the request shares one memo and one deadline
-        of PLAN_SECONDS. A plan whose rule 4 could not be settled in time (the search ran out of
-        time or nodes, which is not a "no") is filled up with upgrades that rule 3 allows until
-        it uses every slot: a plan that uses all its slots satisfies rule 4 whatever else could
-        have been added."""
+        baseline's. Every proof (`deps.bundle`) of the request shares one memo and a deadline
+        of PLAN_SECONDS from the arrival of the request. Rule 4 is mandatory: a plan that takes
+        fewer slots than it has is returned only once no upgrade set of one deployment that
+        rule 3 allows would close an exposure (proved by search to the end, never by a time or
+        node limit). When the deadline comes first, the plan is filled to all its slots with
+        upgrades rule 3 allows if that is possible (a full plan satisfies rule 4); else the
+        search goes on, past the deadline, and the response is slow (see `_finish`)."""
         now = time.monotonic()
         started = min(now, self.arrived) if self.arrived is not None else now
-        if now > started + PLAN_SECONDS:
-            # the request waited out its budget in the queue: no search, only upgrades that
-            # rule 3 allows, as many as a short fill finds (never more than slots)
-            return self._fill(day, slots, [], started, QUEUED_FILL_SECONDS)
         shared = self._shared(started + PLAN_SECONDS)
+        if now > started + PLAN_SECONDS:
+            # the request waited out its budget in the queue: a short fill may reach every slot
+            filled = self._fill(day, slots, [], started, QUEUED_FILL_SECONDS)
+            if self._is_full(day, slots, filled):
+                return filled
+            shared.deadline = now + PLAN_SECONDS               # else it gets a budget of its own
         verdict = False
         if _planner is not None:
             try:
                 plan = self._run_planner(_planner, day, slots, shared)
                 verdict = self._verify_plan(day, slots, plan, shared)
                 if verdict is not False:
-                    return plan if verdict else self._fill(day, slots, plan, started)
+                    return plan if verdict else self._finish(day, slots, plan, shared)
                 self._warn(f"planner broke rule 3 or 4 on day {day} (slots {slots}); "
                            "using the baseline policy")
             except Exception as err:  # pylint: disable=broad-except
@@ -688,8 +693,46 @@ class Service:
             shared.deadline = max(shared.deadline, time.monotonic() + GRACE_SECONDS)
         plan = self._run_planner(baseline, day, slots, shared)
         if self._verify_plan(day, slots, plan, shared) is None:
-            return self._fill(day, slots, plan, started)
+            return self._finish(day, slots, plan, shared)
         return plan
+
+    def _is_full(self, day, slots, plan) -> bool:
+        tally = self._tally(day, slots, plan)
+        return tally is not None and tally[2] == slots
+
+    def _finish(self, day, slots, plan, shared):
+        """`plan` (rules 1 to 3 hold, rule 4 not settled before the deadline) made right: first a
+        short fill to every slot; if that falls short, the proof goes on without the deadline
+        (node budgets growing, at most PROOF_SECONDS in all), and every witness it finds, a set of
+        upgrades of one deployment that rule 3 allows and that closes an exposure, joins the
+        plan, until none is left. Only when that proof itself runs out of nodes and time is
+        the plan returned unproven (logged)."""
+        started = time.monotonic()
+        filled = self._fill(day, slots, plan, None)
+        if self._is_full(day, slots, filled):
+            return filled
+        shared.deadline = started + PROOF_SECONDS
+        limit = 20000
+        plan = list(filled)
+        while True:
+            tally = self._tally(day, slots, plan)
+            if tally is None:
+                return list(filled)
+            chosen, groups, cost = tally
+            if cost == slots:
+                return plan
+            status, found = self._witness(day, slots - cost, chosen, groups, shared, limit)
+            if status == "none":
+                return plan
+            if status == "witness":
+                dep_id, changes = found
+                plan.extend((dep_id, pk, key) for pk, key in changes.items())
+                continue
+            if shared.expired():
+                self._warn(f"rule 4 not settled on day {day} (slots {slots}) after "
+                           f"{PROOF_SECONDS:.0f} s; returning the plan that rule 3 allows")
+                return plan
+            limit = min(limit * 4, 20_000_000)
 
     @staticmethod
     def _warn(message: str) -> None:
@@ -741,56 +784,75 @@ class Service:
                     return False
         if cost == slots:
             return True
-        witness = self._can_add(day, slots - cost, chosen, groups, shared)
-        return None if witness is None else not witness
+        status, _ = self._witness(day, slots - cost, chosen, groups, shared)
+        return {"none": True, "witness": False}.get(status)
 
     def _running(self, dep_id) -> dict:
         return {pk: value[1] for pk, value in self.state.deps[dep_id].pkgs.items()}
 
-    def _can_add(self, day, remaining, chosen, groups, shared):
+    def _witness(self, day, remaining, chosen, groups, shared, limit=20000):
         """Whether some set of upgrades of one deployment, which rule 3 lets join the plan
-        together and which fits in `remaining` slots, would close an open exposure: True with a
-        witness, False when every exposure was searched through, None when the search ran out
-        of time or nodes first (that says nothing about what it did not reach)."""
+        together and which fits in `remaining` slots, would close an open exposure:
+        ("witness", (deployment, {P: V})) with a set, ("none", None) when every exposure was
+        searched through, ("unknown", None) when the deadline or the node limit stopped the
+        search first (that says nothing about what it did not reach). The exposures of one
+        deployment to one package are asked together: a set closes one of them when it moves
+        the package to a release outside the ranges of one of their advisories."""
         state = self.state
-        contexts: dict[str, Context] = {}
+        closing: dict[tuple, tuple] = {}          # (advisory, running key) -> releases that close it
         unknown = False
-        for count, ((dep_id, adv_id), exposure) in enumerate(state.exp.items()):
-            if count & 255 == 255 and shared.expired():
-                return None
+        for dep_id, held in state.dep_exp.items():
+            if shared.expired():
+                return "unknown", None
             dep = state.deps[dep_id]
-            pk = (exposure.ecosystem, exposure.package)
+            if day % 7 not in dep.windows or dep.frozen_on(day):
+                continue
             mine = chosen.get(dep_id)
-            if day % 7 not in dep.windows or dep.frozen_on(day) or (mine and pk in mine):
-                continue
-            ranges = state.advs[adv_id].ranges_t
-            keys = shared.get(pk, ())
-            running = dep.pkgs[pk][1]
-            targets = tuple(k for k in keys[bisect.bisect_right(keys, running):]
-                            if not inside(k, ranges))
-            if not targets:
-                continue
-            if not state.req:
-                if pk[0] == "plain" or (pk, targets[0]) in groups or remaining >= 1:
-                    return True
-                continue
-            for key in targets:
-                price = 1 if pk[0] == "plain" or (pk, key) not in groups else 0
-                if price > remaining:
+            wanted: dict[tuple, list] = {}
+            for adv_id, exposure in held.items():
+                pk = (exposure.ecosystem, exposure.package)
+                if mine and pk in mine:
                     continue
-                if dep_id not in contexts:
-                    contexts[dep_id] = Context(self._running(dep_id), state.req)
-                if contexts[dep_id].valid({**(mine or {}), pk: key}):
-                    return True
-            try:
-                if bundle(self._running(dep_id), mine or {}, pk, targets, shared, state.req,
-                          groups, remaining) is not None:
-                    return True
-            except SearchLimit:
-                if shared.expired():
-                    return None
-                unknown = True
-        return None if unknown else False
+                running = dep.pkgs[pk][1]
+                found = closing.get((adv_id, running))
+                if found is None:
+                    keys = shared.get(pk, ())
+                    ranges = state.advs[adv_id].ranges_t
+                    found = closing[(adv_id, running)] = tuple(
+                        k for k in keys[bisect.bisect_right(keys, running):] if not inside(k, ranges))
+                if found:
+                    wanted.setdefault(pk, []).append(found)
+            if not wanted:
+                continue
+            run = self._running(dep_id)
+            context = None
+            at = {pk: i for i, pk in enumerate(run)}
+            # last packages first: what cannot move there rules out what needs it, later
+            for pk, lists in sorted(wanted.items(), key=lambda item: -at[item[0]]):
+                targets = lists[0] if len(lists) == 1 else tuple(sorted(set().union(*lists)))
+                if not state.req:
+                    for key in targets:
+                        if pk[0] == "plain" or (pk, key) in groups or remaining >= 1:
+                            return "witness", (dep_id, {pk: key})
+                    continue
+                for key in targets:
+                    price = 1 if pk[0] == "plain" or (pk, key) not in groups else 0
+                    if price > remaining:
+                        continue
+                    if context is None:
+                        context = Context(run, state.req)
+                    if context.valid({**(mine or {}), pk: key}):
+                        return "witness", (dep_id, {pk: key})
+                try:
+                    found = bundle(run, mine or {}, pk, targets, shared, state.req, groups,
+                                   remaining, limit=limit, any_set=True)
+                    if found is not None:
+                        return "witness", (dep_id, found)
+                except SearchLimit:
+                    if shared.expired():
+                        return "unknown", None
+                    unknown = True
+        return ("unknown", None) if unknown else ("none", None)
 
     def _fill(self, day, slots, plan, started=None, fixed=None):
         """`plan` with upgrades added, while slots remain, that rule 3 lets join it: first ones
