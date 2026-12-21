@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import bisect
 
-from deps import via_map
+from deps import via
 from vers import fix_days, inside, parse
 
 EXPLOITED_FACTOR = 10
@@ -141,8 +141,8 @@ class State:
         self.advs: dict[str, Adv] = {}
         self.adv_by_pkg: dict[tuple, list] = {}
         self.running: dict[tuple, set] = {}           # package -> deployment ids running it
-        # what each release requires: package -> {version key: ((package, (low, high)), ...)}
-        self.rel_req: dict[tuple, dict] = {}
+        # what each release requires: (package, version key) -> ((package, low, high), ...)
+        self.req: dict[tuple, tuple] = {}
         self.exp: dict[tuple, Exposure] = {}
         self.fix_by: dict[tuple, int] = {}            # (deployment, advisory) -> fix-by day
         self.dep_exp: dict[str, dict] = {}            # deployment -> {advisory -> Exposure}
@@ -173,12 +173,6 @@ class State:
         self.tokens = {tok: ("team", tid) for tid, tok in self.team_token.items()}
         for role, tok in self.role_token.items():
             self.tokens[tok] = (role,)
-
-    # ---- requirements ----------------------------------------------------------------------
-
-    def needs(self, pk, key):
-        """What the release `key` of `pk` requires."""
-        return self.rel_req.get(pk, {}).get(key, ())
 
     # ---- exposures -----------------------------------------------------------------------
 
@@ -272,10 +266,10 @@ class State:
         bisect.insort(self.rel_sorted.setdefault(pk, []), key)
         requires = ev.get("requires")             # a stage-2 log has none: nothing is required
         if requires:
-            self.rel_req.setdefault(pk, {})[key] = tuple(
+            self.req[(pk, key)] = tuple(
                 ((pk[0], r["package"]),
-                 (None if r["range"]["introduced"] is None else parse(pk[0], r["range"]["introduced"]),
-                  None if r["range"]["fixed"] is None else parse(pk[0], r["range"]["fixed"])))
+                 None if r["range"]["introduced"] is None else parse(pk[0], r["range"]["introduced"]),
+                 None if r["range"]["fixed"] is None else parse(pk[0], r["range"]["fixed"]))
                 for r in requires)
 
     def _apply_yank(self, ev) -> None:
@@ -343,7 +337,7 @@ class State:
             dep.scans[-1] = (day, new)
         else:
             dep.scans.append((day, new))
-        dep.via = via_map({pk: value[1] for pk, value in new.items()}, self.needs)
+        dep.via = via({pk: value[1] for pk, value in new.items()}, self.req)
         held = self.dep_exp.get(dep.deployment_id)
         if held:
             for advisory_id in list(held):
