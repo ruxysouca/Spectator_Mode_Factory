@@ -77,6 +77,7 @@ def plan(day, slots, deployments, releases, advisories, fix_by, requires) -> lis
     deployment, which rule 3 allows to join the plan together, would close, add such a set
     with the fewest upgrades and walk again; stop when there is none."""
     started = time.monotonic()
+    cutoff = getattr(releases, "deadline", None)      # a deps.Shared brings the request's own
     ranked = []
     for (dep_id, adv_id), due in fix_by.items():
         dep = deployments.get(dep_id)
@@ -140,7 +141,8 @@ def plan(day, slots, deployments, releases, advisories, fix_by, requires) -> lis
         found = None
         failed: set = set()
         for _, dep_id, adv_id in ranked:
-            if time.monotonic() - started > WORK_SECONDS:
+            if time.monotonic() - started > WORK_SECONDS or \
+                    (cutoff is not None and time.monotonic() > cutoff):
                 break
             pk = advisories[adv_id].package
             mine = chosen.get(dep_id) or {}
@@ -152,7 +154,7 @@ def plan(day, slots, deployments, releases, advisories, fix_by, requires) -> lis
             try:
                 found = bundle(deployments[dep_id].packages, mine, pk, targets, releases,
                                requires, groups, slots - used)
-            except SearchLimit:
+            except SearchLimit:             # no answer: the walk goes on, the plan may be underfilled
                 found = None
             if found is not None:
                 add(dep_id, found)

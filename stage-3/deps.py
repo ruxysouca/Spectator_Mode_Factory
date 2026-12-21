@@ -13,9 +13,33 @@ nothing. `Rel` maps P to its ascending, not yanked release keys.
 """
 from __future__ import annotations
 
+import time
+
 
 class SearchLimit(RuntimeError):
     """`bundle` gave up after its node budget: nothing is known about the question."""
+
+
+class Shared(dict):
+    """`releases` for one planning request: `{P: ascending, not yanked release keys}` that also
+    carries what the callers of `bundle` (the planner, the baseline and the service's check)
+    share while it lasts: the `requires` it was made for, a memo of `bundle` answers and a
+    `deadline` (a `time.monotonic()` value, or None) after which `bundle` raises SearchLimit.
+    Keep it for one request only: the memo is valid while releases and requires stay as they
+    were when it was made."""
+
+    MEMO_KEYS = 20000                 # past this many questions the memo starts afresh
+    PER_KEY = 8                       # answers kept for one question (they differ in `paid`)
+
+    def __init__(self, releases=(), requires=None, deadline=None):
+        super().__init__(releases)
+        self.requires = requires
+        self.deadline = deadline
+        self.memo: dict = {}
+        self.hits = self.misses = 0
+
+    def expired(self) -> bool:
+        return self.deadline is not None and time.monotonic() > self.deadline
 
 
 def holds(key, low, high) -> bool:
@@ -93,16 +117,44 @@ class Context:
 
 
 def bundle(running: dict, chosen: dict, package, targets, releases: dict, requires: dict,
-           paid, remaining: int, limit: int = 20000):
+           paid, remaining: int, limit: int = 20000, deadline=None):
     """The fewest further upgrades `{P: V}`, on top of `chosen` (upgrades already in the plan
     for this deployment, which stay as they are), that move `package` to one of `targets`
     (ascending newer releases) and leave rule 3's requirements holding; None when there is
     none. Further upgrades add at most `remaining` slots: a plain upgrade takes one, a
     non-plain `(P, V)` takes one unless `paid` (the non-plain upgrades already in the plan)
     holds it, and one `(P, V)` is paid once. Among the smallest sets the oldest target and the
-    oldest versions of forced packages win. Raises SearchLimit after `limit` search nodes."""
+    oldest versions of forced packages win. Raises SearchLimit after `limit` search nodes or
+    past `deadline` (`time.monotonic()`; a Shared `releases` brings its own): that says nothing
+    about the answer and is never remembered.
+
+    When `releases` is a `Shared` made for `requires`, answers are remembered in it, found ones
+    and proven "none"s alike, together with the `(P, V) in paid` questions they depended on, so
+    equal questions from any caller (other deployments with the same inventory, the planner, the
+    baseline, the service's check) cost one search. A "none" proven for `remaining` also holds
+    for less; a found set holds for the `remaining` between its cost and the one it was found
+    for."""
     if package in chosen or package not in running:
         return None
+    shared = releases if isinstance(releases, Shared) and releases.requires is requires else None
+    if deadline is None and shared is not None:
+        deadline = shared.deadline
+    if deadline is not None and time.monotonic() > deadline:
+        raise SearchLimit("past the deadline")
+    memo_key = None
+    if shared is not None:
+        memo_key = (tuple(sorted(running.items())), tuple(sorted(chosen.items())), package,
+                    tuple(targets))
+        for foot, answer, cost_of, proved in shared.memo.get(memo_key, ()):
+            if all((k in paid) == there for k, there in foot.items()):
+                if answer is None and remaining <= proved:
+                    shared.hits += 1
+                    return None
+                if answer is not None and cost_of <= remaining <= proved:
+                    shared.hits += 1
+                    return dict(answer)
+        shared.misses += 1
+    touched: dict = {}                   # the (P, V) in paid questions the search asked
     base = {**running, **chosen}
     fixed = set(chosen)
     budget = [limit]
@@ -119,9 +171,12 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
         for pk, v in new.items():
             if pk[0] == "plain":
                 total += 1
-            elif (pk, v) not in paid and (pk, v) not in groups:
-                groups.add((pk, v))
-                total += 1
+            else:
+                if memo_key is not None and (pk, v) not in touched:
+                    touched[(pk, v)] = (pk, v) in paid
+                if (pk, v) not in paid and (pk, v) not in groups:
+                    groups.add((pk, v))
+                    total += 1
         return total
 
     def search(new: dict, depth: int):
@@ -132,6 +187,8 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
         budget[0] -= 1
         if budget[0] < 0:
             raise SearchLimit(f"more than {limit} nodes")
+        if deadline is not None and budget[0] & 63 == 0 and time.monotonic() > deadline:
+            raise SearchLimit("past the deadline")
         changed = fixed | new.keys()
         after = {**base, **new}
         broken = _violations(after, changed, requires)
@@ -168,6 +225,24 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
         failed[state] = deeper
         return None, deeper
 
+    def remember(answer):
+        if memo_key is None:
+            return
+        entries = shared.memo.get(memo_key)
+        if entries is None:
+            if len(shared.memo) >= Shared.MEMO_KEYS:
+                shared.memo.clear()
+            entries = shared.memo[memo_key] = []
+        price = cost(answer) if answer is not None else 0
+        for i, (foot, there, cost_of, proved) in enumerate(entries):
+            if foot == touched and (there is None) == (answer is None):
+                entries[i] = (foot, there if answer is None else answer, cost_of,
+                              max(proved, remaining))
+                return
+        if len(entries) < Shared.PER_KEY:
+            entries.append((dict(touched), None if answer is None else dict(answer), price,
+                            remaining))
+
     free = len(running) - len(fixed & running.keys())
     for depth in range(0, free):                  # further upgrades beyond the first one
         deeper = False
@@ -177,8 +252,10 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
                 continue
             found, more = search(new, depth)
             if found is not None:
+                remember(found)
                 return found
             deeper = deeper or more
         if not deeper:                            # every branch ended, none for want of depth
-            return None
+            break
+    remember(None)
     return None

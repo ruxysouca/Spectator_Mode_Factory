@@ -16,7 +16,7 @@ import time
 from urllib.parse import parse_qsl, unquote
 
 import baseline
-from deps import Context, SearchLimit, bundle, valid
+from deps import Context, SearchLimit, Shared, bundle, valid
 from state import State
 from store import Store
 from vers import ECOSYSTEMS, VersionError, inside, is_id, is_name, parse
@@ -39,24 +39,9 @@ FORMAT = "exposure-state"
 FORMAT_VERSION = 3                       # versions 1 and 2 are the earlier stages' formats
 IMPORTABLE_VERSIONS = (1, 2, 3)
 MAX_REQUIRES = 10
-VERIFY_SECONDS = 0.3                     # how long a plan check looks for an upgrade left out
-
-
-class _Available:
-    """`releases` for deps.bundle: the ascending keys of a package that are not yanked."""
-
-    def __init__(self, state):
-        self.state, self.kept = state, {}
-
-    def get(self, pk, default=()):
-        found = self.kept.get(pk)
-        if found is None:
-            keys = self.state.rel_sorted.get(pk)
-            if keys is None:
-                return default
-            gone = self.state.yanked.get(pk)
-            found = self.kept[pk] = tuple(k for k in keys if k not in gone) if gone else tuple(keys)
-        return found
+PLAN_SECONDS = 0.5                       # how long a plan request searches for proofs (rule 4)
+GRACE_SECONDS = 0.1                      # what the baseline may still search after the planner failed
+FILL_SECONDS = 0.15                      # how long filling the slots of an unproven plan may take
 
 
 class HttpError(Exception):
@@ -634,34 +619,49 @@ class Service:
 
     # ---- planning ----------------------------------------------------------------------
 
-    def _planner_inputs(self, mod, day):
+    def _shared(self, deadline) -> Shared:
+        """The releases of one plan request (ascending keys, yanked ones not offered), with the
+        memo and deadline the planner, the baseline and the check share."""
+        state = self.state
+        releases = {}
+        for pk, keys in state.rel_sorted.items():
+            gone = state.yanked.get(pk)
+            releases[pk] = tuple(k for k in keys if k not in gone) if gone else tuple(keys)
+        return Shared(releases, state.req, deadline)
+
+    def _planner_inputs(self, mod, day, shared):
         """The planner's view of the state on `day`: deployments frozen on that day, and their
         fix_by pairs, are left out; yanked releases are not offered."""
         state = self.state
         deployments = {i: mod.Deployment(d.criticality, tuple(d.windows),
                                          {pk: pv[1] for pk, pv in d.pkgs.items()})
                        for i, d in state.deps.items() if not d.frozen_on(day)}
-        releases = {}
-        for pk, keys in state.rel_sorted.items():
-            gone = state.yanked.get(pk)
-            releases[pk] = tuple(k for k in keys if k not in gone) if gone else tuple(keys)
         advisories = {i: mod.Advisory(a.pk, a.ranges_t, a.severity, a.likelihood,
                                       a.exploited_day) for i, a in state.advs.items()}
         fix_by = state.fix_by          # read-only for the planner
         if len(deployments) < len(state.deps):
             fix_by = {pair: due for pair, due in fix_by.items() if pair[0] in deployments}
-        return deployments, releases, advisories, fix_by, state.req
+        return deployments, shared, advisories, fix_by, state.req
 
-    def _run_planner(self, mod, day, slots):
-        out = mod.plan(day, slots, *self._planner_inputs(mod, day))
+    def _run_planner(self, mod, day, slots, shared):
+        out = mod.plan(day, slots, *self._planner_inputs(mod, day, shared))
         return [(u.deployment_id, tuple(u.package), tuple(u.version)) for u in out]
 
     def _make_plan(self, day, slots):
+        """The plan of `day`: the planner's, when it passes the checks of rules 3 and 4; else the
+        baseline's. Every proof (`deps.bundle`) of the request shares one memo and one deadline
+        of PLAN_SECONDS. A plan whose rule 4 could not be settled in time (the search ran out of
+        time or nodes, which is not a "no") is filled up with upgrades that rule 3 allows until
+        it uses every slot: a plan that uses all its slots satisfies rule 4 whatever else could
+        have been added."""
+        shared = self._shared(time.monotonic() + PLAN_SECONDS)
+        verdict = False
         if _planner is not None:
             try:
-                plan = self._run_planner(_planner, day, slots)
-                if self._verify_plan(day, slots, plan):
-                    return plan
+                plan = self._run_planner(_planner, day, slots, shared)
+                verdict = self._verify_plan(day, slots, plan, shared)
+                if verdict is not False:
+                    return plan if verdict else self._fill(day, slots, plan)
                 self._warn(f"planner broke rule 3 or 4 on day {day} (slots {slots}); "
                            "using the baseline policy")
             except Exception as err:  # pylint: disable=broad-except
@@ -669,32 +669,34 @@ class Service:
                            "using the baseline policy")
         else:
             self._warn("planner module unavailable; using the baseline policy")
-        return self._run_planner(baseline, day, slots)
+        if shared.deadline is not None:
+            shared.deadline = max(shared.deadline, time.monotonic() + GRACE_SECONDS)
+        plan = self._run_planner(baseline, day, slots, shared)
+        if self._verify_plan(day, slots, plan, shared) is None:
+            return self._fill(day, slots, plan)
+        return plan
 
     @staticmethod
     def _warn(message: str) -> None:
         print(f"[plan-fallback] {message}", file=sys.stderr, flush=True)
 
-    def _verify_plan(self, day, slots, plan) -> bool:
-        """Rules 3 and 4 of §1 as stages 2 and 3 state them, checked on their own: slots are
-        counted as stage 2 says (an upgrade of a plain package takes a slot of its own,
-        upgrades of one other package to one version share one), and one deployment's
-        upgrades are carried out together, so every requirement of and on an upgraded
-        package must hold. A plan that takes fewer slots than it has must leave no set of
-        upgrades of one deployment, which rule 3 allows, that would close an exposure."""
+    def _tally(self, day, slots, plan):
+        """(chosen {deployment: {P: V}}, paid non-plain (P, V) set, slots taken), or None when
+        the plan breaks rule 1, 2 or the slot count: a deployment closed, frozen or not
+        running the package, a release unknown, yanked or not newer, an upgrade twice."""
         state = self.state
         seen, groups, cost = set(), set(), 0
         chosen: dict[str, dict] = {}
         for dep_id, pk, key in plan:
             dep = state.deps.get(dep_id)
             if dep is None or day % 7 not in dep.windows or dep.frozen_on(day):
-                return False
+                return None
             running = dep.pkgs.get(pk)
             if running is None or key not in state.rel_text.get(pk, ()) \
                     or key in state.yanked.get(pk, ()) or not key > running[1]:
-                return False
+                return None
             if (dep_id, pk) in seen:
-                return False
+                return None
             seen.add((dep_id, pk))
             chosen.setdefault(dep_id, {})[pk] = key
             if pk[0] == "plain":
@@ -702,34 +704,52 @@ class Service:
             elif (pk, key) not in groups:
                 groups.add((pk, key))
                 cost += 1
-        if cost > slots:
+        return (chosen, groups, cost) if cost <= slots else None
+
+    def _verify_plan(self, day, slots, plan, shared):
+        """Rules 3 and 4 of §1 as stages 2 and 3 state them, checked on their own: slots are
+        counted as stage 2 says (an upgrade of a plain package takes a slot of its own,
+        upgrades of one other package to one version share one), and one deployment's
+        upgrades are carried out together, so every requirement of and on an upgraded
+        package must hold. A plan that takes fewer slots than it has must leave no set of
+        upgrades of one deployment, which rule 3 allows, that would close an exposure.
+        True: the plan is right. False: it breaks a rule. None: rules 1 to 3 hold and rule 4
+        could not be settled in time."""
+        tally = self._tally(day, slots, plan)
+        if tally is None:
             return False
+        chosen, groups, cost = tally
+        state = self.state
         if state.req:
             for dep_id, changes in chosen.items():
                 if not valid(self._running(dep_id), changes, state.req):
                     return False
-        return cost == slots or not self._can_add(day, slots - cost, chosen, groups)
+        if cost == slots:
+            return True
+        witness = self._can_add(day, slots - cost, chosen, groups, shared)
+        return None if witness is None else not witness
 
     def _running(self, dep_id) -> dict:
         return {pk: value[1] for pk, value in self.state.deps[dep_id].pkgs.items()}
 
-    def _can_add(self, day, remaining, chosen, groups) -> bool:
+    def _can_add(self, day, remaining, chosen, groups, shared):
         """Whether some set of upgrades of one deployment, which rule 3 lets join the plan
-        together and which fits in `remaining` slots, would close an open exposure. Looks for
-        a witness for at most VERIFY_SECONDS: past that it reports none, since a search
-        that stops says nothing about what it did not reach."""
+        together and which fits in `remaining` slots, would close an open exposure: True with a
+        witness, False when every exposure was searched through, None when the search ran out
+        of time or nodes first (that says nothing about what it did not reach)."""
         state = self.state
-        started = time.monotonic()
-        available = _Available(state)
         contexts: dict[str, Context] = {}
-        for (dep_id, adv_id), exposure in state.exp.items():
+        unknown = False
+        for count, ((dep_id, adv_id), exposure) in enumerate(state.exp.items()):
+            if count & 255 == 255 and shared.expired():
+                return None
             dep = state.deps[dep_id]
             pk = (exposure.ecosystem, exposure.package)
             mine = chosen.get(dep_id)
             if day % 7 not in dep.windows or dep.frozen_on(day) or (mine and pk in mine):
                 continue
             ranges = state.advs[adv_id].ranges_t
-            keys = available.get(pk, ())
+            keys = shared.get(pk, ())
             running = dep.pkgs[pk][1]
             targets = tuple(k for k in keys[bisect.bisect_right(keys, running):]
                             if not inside(k, ranges))
@@ -739,28 +759,90 @@ class Service:
                 if pk[0] == "plain" or (pk, targets[0]) in groups or remaining >= 1:
                     return True
                 continue
-            run = None
             for key in targets:
                 price = 1 if pk[0] == "plain" or (pk, key) not in groups else 0
                 if price > remaining:
                     continue
                 if dep_id not in contexts:
                     contexts[dep_id] = Context(self._running(dep_id), state.req)
-                run = contexts[dep_id].running
                 if contexts[dep_id].valid({**(mine or {}), pk: key}):
                     return True
-            if time.monotonic() - started > VERIFY_SECONDS:
-                return False
             try:
-                run = run or self._running(dep_id)
-                if bundle(run, mine or {}, pk, targets, available, state.req, groups, remaining,
-                          limit=500) is not None:
+                if bundle(self._running(dep_id), mine or {}, pk, targets, shared, state.req,
+                          groups, remaining) is not None:
                     return True
             except SearchLimit:
-                pass
-            if time.monotonic() - started > VERIFY_SECONDS:
+                if shared.expired():
+                    return None
+                unknown = True
+        return None if unknown else False
+
+    def _fill(self, day, slots, plan):
+        """`plan` with upgrades added, while slots remain, that rule 3 lets join it: first ones
+        that close an open exposure, then ones that open none (a release outside every
+        advisory range of its package). Used when the rule 4 proof timed out: a plan that
+        takes all its slots cannot be faulted for leaving one unused."""
+        state = self.state
+        tally = self._tally(day, slots, plan)
+        if tally is None:
+            return plan
+        chosen, groups, cost = tally
+        out = list(plan)
+        until = time.monotonic() + FILL_SECONDS
+        contexts: dict[str, Context] = {}
+
+        def try_add(dep_id, pk, targets) -> bool:
+            nonlocal cost
+            mine = chosen.get(dep_id, {})
+            if pk in mine:
                 return False
-        return False
+            for key in targets:
+                price = 1 if pk[0] == "plain" or (pk, key) not in groups else 0
+                if cost + price > slots:
+                    continue
+                if state.req:
+                    if dep_id not in contexts:
+                        contexts[dep_id] = Context(self._running(dep_id), state.req)
+                    if not contexts[dep_id].valid({**mine, pk: key}):
+                        continue
+                chosen.setdefault(dep_id, {})[pk] = key
+                if pk[0] != "plain":
+                    groups.add((pk, key))
+                cost += price
+                out.append((dep_id, pk, key))
+                return True
+            return False
+
+        def releases_after(pk, running):
+            keys = state.rel_sorted.get(pk, ())
+            gone = state.yanked.get(pk)
+            return [k for k in keys[bisect.bisect_right(keys, running):] if not gone or k not in gone]
+
+        for count, ((dep_id, adv_id), exposure) in enumerate(state.exp.items()):
+            if cost >= slots or (count & 63 == 63 and time.monotonic() > until):
+                break
+            dep = state.deps[dep_id]
+            if day % 7 not in dep.windows or dep.frozen_on(day):
+                continue
+            pk = (exposure.ecosystem, exposure.package)
+            ranges = state.advs[adv_id].ranges_t
+            try_add(dep_id, pk, [k for k in releases_after(pk, dep.pkgs[pk][1])
+                                 if not inside(k, ranges)])
+        if cost < slots:
+            ranges_of: dict = {}
+            for dep_id, dep in state.deps.items():
+                if cost >= slots or time.monotonic() > until:
+                    break
+                if day % 7 not in dep.windows or dep.frozen_on(day):
+                    continue
+                for pk, value in dep.pkgs.items():
+                    if cost >= slots:
+                        break
+                    if pk not in ranges_of:
+                        ranges_of[pk] = [state.advs[i].ranges_t for i in state.adv_by_pkg.get(pk, ())]
+                    try_add(dep_id, pk, [k for k in releases_after(pk, value[1])
+                                         if not any(inside(k, r) for r in ranges_of[pk])])
+        return out
 
     # ---- test endpoints ----------------------------------------------------------------
 

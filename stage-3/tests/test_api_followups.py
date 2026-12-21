@@ -130,7 +130,7 @@ class FallbackLogging(unittest.TestCase):
         for dep in ("d2", "d3"):
             self.call(SCANNER, f"/deployments/{dep}/scans", {"day": 0, "packages": [
                 {"ecosystem": "crane", "package": "libq", "version": "1.0-1"}]}, f"s{dep}")
-        plan = self.svc._run_planner(baseline, 7, 2)     # 2 slots: d1's plain upgrade + one shared
+        plan = self.svc._run_planner(baseline, 7, 2, self.svc._shared(None))     # 2 slots: d1's plain upgrade + one shared
         self.assertEqual(sorted(p for p in plan if p[1][0] == "crane"),
                          [("d2", ("crane", "libq"), vers.parse("crane", "1.0-2")),
                           ("d3", ("crane", "libq"), vers.parse("crane", "1.0-2"))])

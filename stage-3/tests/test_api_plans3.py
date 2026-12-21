@@ -163,6 +163,65 @@ class Plans(unittest.TestCase):
         self.assertIn("[plan-fallback]", err)
         self.assertNotIn(key("2.0.0"), [k for _, p, k in made if p == pk("libz")])
 
+    # ---- time limits: an unproven plan is filled, never trusted as proof ---------------------
+
+    def test_a_timed_out_proof_fills_the_slots_with_upgrades_rule_three_allows(self):
+        self.bundle_world()
+        self.release("other", "1.0.0")
+        self.release("other", "2.0.0")
+        self.scan("d1", other="1.0.0")
+        saved = service_mod.PLAN_SECONDS
+        service_mod.PLAN_SECONDS = -1.0                   # the deadline has gone before any search
+        try:
+            made, err = self.asked(lambda *a: [], slots=3)
+        finally:
+            service_mod.PLAN_SECONDS = saved
+        # the set (libz, api, worker) was not reached; the plan takes its slot with the one
+        # upgrade that opens nothing and breaks nothing, and breaks no requirement
+        self.assertEqual(made, [("d1", pk("other"), key("2.0.0"))])
+        self.assertEqual(err, "")
+
+    def test_fill_closes_exposures_first_and_leaves_requirements_alone(self):
+        self.bundle_world()
+        self.release("lone", "1.0.0")
+        self.release("lone", "1.1.0")
+        self.release("other", "1.0.0")
+        self.release("other", "2.0.0")
+        self.scan("d1", lone="1.0.0", other="1.0.0")
+        self.advise("A9", "lone", "1.1.0")
+        self.advise("A8", "other", "1.5.0")               # other 2.0.0 stays outside it
+        got = self.svc._fill(0, 2, [])
+        self.assertEqual(got, [("d1", pk("lone"), key("1.1.0")), ("d1", pk("other"), key("2.0.0"))])
+        self.assertEqual(self.svc._fill(0, 1, []), [("d1", pk("lone"), key("1.1.0"))])
+        # a plan that already holds the three-set keeps it, whatever the slots
+        three = [("d3", pk("libz"), key("1.1.0")), ("d3", pk("api"), key("2.0.0")),
+                 ("d3", pk("worker"), key("2.0.0"))]
+        self.assertEqual(self.svc._fill(0, 3, three)[:3], three)
+
+    def test_a_search_cut_short_is_not_a_no(self):
+        self.bundle_world()
+        shared = self.svc._shared(0.0)                    # expired
+        self.assertTrue(shared.expired())
+        self.assertIsNone(self.svc._can_add(0, 3, {}, set(), shared))
+        self.assertIsNone(self.svc._verify_plan(0, 3, [], shared))
+        # given time, the same question has a witness (so the empty plan is wrong)
+        self.assertIs(self.svc._verify_plan(0, 3, [], self.svc._shared(None)), False)
+
+    def test_the_planner_and_the_check_share_the_memo(self):
+        self.bundle_world()
+        seen = []
+
+        def spy(day, slots, deployments, releases, advisories, fix_by, requires):
+            seen.append(releases)
+            got = service_mod.bundle(deployments["d3"].packages, {}, pk("libz"),
+                                     (key("1.1.0"),), releases, requires, set(), slots)
+            return [baseline.Upgrade("d3", p, k) for p, k in got.items()]
+
+        made, err = self.asked(spy)
+        self.assertEqual((len(made), err), (3, ""))
+        self.assertIsInstance(seen[0], service_mod.Shared)
+        self.assertGreaterEqual(seen[0].misses, 1)
+
     def test_shared_free_targets_cost_nothing_at_capacity(self):
         self.bundle_world()
         self.scan("d1", libz="1.0.0", api="1.0.0", worker="1.0.0")

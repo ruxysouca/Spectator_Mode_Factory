@@ -170,6 +170,116 @@ class Bundle(unittest.TestCase):
         self.assertIsNotNone(self.find(3, limit=50))
 
 
+class BundleMemo(unittest.TestCase):
+    """deps.Shared: one memo for every caller of bundle in a request."""
+
+    def setUp(self):
+        self.running = {p("libz"): v(1), p("api"): v(1), p("worker"): v(1)}
+        self.requires = {
+            (p("api"), v(1)): req(("libz", None, v(1, 1))),
+            (p("worker"), v(1)): req(("libz", None, v(1, 1))),
+            (p("api"), v(2)): req(("libz", v(1, 1), None)),
+            (p("worker"), v(2)): req(("libz", v(1, 1), v(2))),
+        }
+        self.shared = deps.Shared({p("libz"): (v(1), v(1, 1), v(2)), p("api"): (v(1), v(2)),
+                                   p("worker"): (v(1), v(2))}, self.requires)
+
+    def find(self, remaining, paid=(), **extra):
+        args = dict(chosen={}, package=p("libz"), targets=(v(1, 1),), releases=self.shared,
+                    requires=self.requires, paid=set(paid), remaining=remaining)
+        args.update(extra)
+        return deps.bundle(self.running, **args)
+
+    def test_an_equal_question_is_answered_once(self):
+        first = self.find(3)
+        self.assertEqual((self.shared.hits, self.shared.misses), (0, 1))
+        self.assertEqual(self.find(3), first)
+        self.assertEqual(self.find(3), first)
+        self.assertEqual(self.shared.hits, 2)
+        again = self.find(3)
+        again[p("libz")] = v(9)                 # the caller's copy is its own
+        self.assertEqual(self.find(3), first)
+
+    def test_a_found_set_holds_between_its_cost_and_the_budget_it_was_found_for(self):
+        self.find(5)
+        self.assertEqual(len(self.find(3)), 3)
+        self.assertIsNone(self.find(2))         # below its cost: not answered from the memo
+        self.assertEqual(self.shared.hits, 1)
+
+    def test_a_proven_none_holds_for_less_but_not_for_more(self):
+        self.assertIsNone(self.find(2))
+        hits = self.shared.hits
+        self.assertIsNone(self.find(1))
+        self.assertIsNone(self.find(0))
+        self.assertEqual(self.shared.hits, hits + 2)
+        self.assertEqual(len(self.find(3)), 3)  # more budget: searched again, and found
+
+    def test_another_deployment_paying_for_a_shared_target_makes_it_fit(self):
+        self.assertIsNone(self.find(1, paid={(p("api"), v(2))}))
+        self.assertIsNone(self.find(1, paid=()))
+        got = self.find(1, paid={(p("api"), v(2)), (p("worker"), v(2))})
+        self.assertEqual(got, {p("libz"): v(1, 1), p("api"): v(2), p("worker"): v(2)})
+        self.assertIsNone(self.find(0, paid=()))
+
+    def test_a_search_that_stopped_is_not_remembered(self):
+        with self.assertRaises(deps.SearchLimit):
+            self.find(3, limit=0)
+        self.assertEqual(self.shared.memo, {})
+        self.shared.deadline = 0.0              # long past
+        with self.assertRaises(deps.SearchLimit):
+            self.find(3)
+        self.assertEqual(self.shared.memo, {})
+        self.shared.deadline = None
+        self.assertEqual(len(self.find(3)), 3)
+
+    def test_the_deadline_stops_a_long_search(self):
+        names = [("wren", f"c{i}") for i in range(30)]
+        running = {n: v(1) for n in names}
+        releases = deps.Shared({n: (v(1), v(2)) for n in names[:-1]} | {names[-1]: (v(1),)}, {})
+        requires = {}
+        for a, b in zip(names, names[1:]):                   # a lockstep chain: each needs the next
+            requires[(a, v(2))] = ((b, v(2), None),)
+        releases.requires = requires
+        releases.deadline = deps.time.monotonic() + 0.05
+        started = deps.time.monotonic()
+        try:
+            got = deps.bundle(running, {}, names[0], (v(2),), releases, requires, set(), 40)
+        except deps.SearchLimit:
+            got = "limit"
+        self.assertLess(deps.time.monotonic() - started, 1.0)
+        self.assertIn(got, (None, "limit"))
+
+    def test_memo_gives_the_unmemoized_answer_on_random_worlds(self):
+        rng = random.Random(5)
+        helper = BundleAgainstEnumeration()
+        shared_worlds = 0
+        for _ in range(200):
+            running, releases, requires, names = helper.world(rng)
+            shared = deps.Shared(releases, requires)
+            newer = {n: [x for x in releases[n] if x > running[n]] for n in names}
+            candidates = [n for n in names if newer[n]]
+            if not candidates:
+                continue
+            for _ in range(12):                       # many questions on one world: hits happen
+                package = rng.choice(candidates)
+                targets = tuple(newer[package][:2])
+                chosen = {}
+                others = [n for n in names if n != package and newer[n]]
+                if others and rng.random() < 0.3:
+                    c = rng.choice(others)
+                    chosen[c] = rng.choice(newer[c])
+                paid = {(n, newer[n][0]) for n in names if newer[n] and n[0] == "wren"
+                        and rng.random() < 0.4}
+                remaining = rng.randint(0, 4)
+                args = (running, chosen, package, targets)
+                self.assertEqual(
+                    deps.bundle(*args, shared, requires, paid, remaining),
+                    deps.bundle(*args, releases, requires, paid, remaining),
+                    (running, chosen, package, targets, paid, remaining))
+            shared_worlds += shared.hits > 0
+        self.assertGreater(shared_worlds, 20)
+
+
 class BundleAgainstEnumeration(unittest.TestCase):
     """Random small worlds: bundle finds a set exactly when one exists and no set is smaller."""
 
