@@ -22,7 +22,7 @@ import bisect
 import time
 from dataclasses import dataclass
 
-from deps import SearchLimit, bundle, valid
+from deps import Context, SearchLimit, bundle
 
 WORK_SECONDS = 0.6          # past this, only the walks that cost nothing to search go on
 
@@ -89,6 +89,15 @@ def plan(day, slots, deployments, releases, advisories, fix_by, requires) -> lis
     groups: set = set()                   # non-plain (package, version key) already paid
     used = 0
     order: list = []                      # the upgrades in the order they were added
+    contexts: dict[str, Context] = {}
+    revision: dict[str, int] = {}         # how many times a deployment's upgrades changed
+    refused: dict[tuple, tuple] = {}      # an exposure passed over, and what the plan was then
+
+    def context(dep_id) -> Context:
+        found = contexts.get(dep_id)
+        if found is None:
+            found = contexts[dep_id] = Context(deployments[dep_id].packages, requires)
+        return found
 
     def cost(pk, key) -> int:
         return 1 if pk[0] == "plain" or (pk, key) not in groups else 0
@@ -101,6 +110,7 @@ def plan(day, slots, deployments, releases, advisories, fix_by, requires) -> lis
                 groups.add((pk, key))
             chosen.setdefault(dep_id, {})[pk] = key
             order.append(Upgrade(dep_id, pk, key))
+        revision[dep_id] = revision.get(dep_id, 0) + 1
 
     def closers(dep_id, adv, pk):
         running = deployments[dep_id].packages[pk]
@@ -114,12 +124,17 @@ def plan(day, slots, deployments, releases, advisories, fix_by, requires) -> lis
             mine = chosen.get(dep_id)
             if mine is not None and pk in mine:
                 continue
-            running = deployments[dep_id].packages
+            state = (revision.get(dep_id, 0), len(groups))
+            if refused.get((dep_id, adv_id)) == state:   # nothing it depends on has changed
+                continue
+            check = context(dep_id)
             for key in closers(dep_id, advisories[adv_id], pk):
-                if used + cost(pk, key) <= slots and valid(running, {**(mine or {}), pk: key}, requires):
+                if used + cost(pk, key) <= slots and check.valid({**(mine or {}), pk: key}):
                     add(dep_id, {pk: key})
                     added = True
                     break
+            else:
+                refused[(dep_id, adv_id)] = state
         if added:
             continue
         found = None

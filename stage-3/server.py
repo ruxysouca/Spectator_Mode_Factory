@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import gc
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -119,6 +120,11 @@ def main() -> None:
     except ValueError:
         port = 8080
     service = Service(data_dir())          # recovery completes before the port opens
+    # The state is a large, long-lived graph with no cycles worth collecting: a full
+    # collection of it costs tens of milliseconds, so keep the collector out of requests.
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(100_000, 50, 1_000)
     httpd = Server(("0.0.0.0", port), make_handler(service))
     print(f"exposure listening on :{port}", file=sys.stderr, flush=True)
     try:

@@ -68,6 +68,30 @@ def valid(running: dict, changes: dict, requires: dict) -> bool:
     return not _violations({**running, **changes}, changes.keys(), requires)
 
 
+class Context:
+    """`valid` for many sets of changes on one deployment: the requirements on each running
+    package are indexed once, so a check looks only at the packages it changes."""
+
+    def __init__(self, running: dict, requires: dict):
+        self.running, self.requires = running, requires
+        self.incoming: dict = {}
+        for pk, key in running.items():
+            for dst, low, high in requires.get((pk, key), ()):
+                self.incoming.setdefault(dst, []).append((pk, low, high))
+
+    def valid(self, changes: dict) -> bool:
+        running, requires = self.running, self.requires
+        for pk, key in changes.items():
+            for dst, low, high in requires.get((pk, key), ()):
+                there = changes.get(dst) or running.get(dst)
+                if there is None or not holds(there, low, high):
+                    return False
+            for src, low, high in self.incoming.get(pk, ()):
+                if src not in changes and not holds(key, low, high):
+                    return False
+        return True
+
+
 def bundle(running: dict, chosen: dict, package, targets, releases: dict, requires: dict,
            paid, remaining: int, limit: int = 20000):
     """The fewest further upgrades `{P: V}`, on top of `chosen` (upgrades already in the plan
@@ -82,7 +106,7 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
     base = {**running, **chosen}
     fixed = set(chosen)
     budget = [limit]
-    failed: set = set()
+    failed: dict = {}          # state -> whether the failure was only for lack of depth
 
     def newer(pk):
         if pk not in running:
@@ -101,9 +125,10 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
         return total
 
     def search(new: dict, depth: int):
+        """(solution or None, whether a deeper search could find more)."""
         state = (frozenset(new.items()), depth)
         if state in failed:
-            return None
+            return None, failed[state]
         budget[0] -= 1
         if budget[0] < 0:
             raise SearchLimit(f"more than {limit} nodes")
@@ -111,8 +136,11 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
         after = {**base, **new}
         broken = _violations(after, changed, requires)
         if not broken:
-            return dict(new)
-        if depth > 0:
+            return dict(new), False
+        deeper = False
+        if depth == 0:
+            deeper = True
+        else:
             options = None
             for src, dst, low, high in broken:
                 if src in changed and dst in changed:      # two fixed ends: nothing can mend it
@@ -133,19 +161,24 @@ def bundle(running: dict, chosen: dict, package, targets, releases: dict, requir
                 trial = {**new, pk: v}
                 if cost(trial) > remaining:
                     continue
-                found = search(trial, depth - 1)
+                found, more = search(trial, depth - 1)
                 if found is not None:
-                    return found
-        failed.add(state)
-        return None
+                    return found, False
+                deeper = deeper or more
+        failed[state] = deeper
+        return None, deeper
 
-    free = sum(1 for pk in running if pk not in chosen)
+    free = len(running) - len(fixed & running.keys())
     for depth in range(0, free):                  # further upgrades beyond the first one
+        deeper = False
         for target in targets:
             new = {package: target}
             if cost(new) > remaining:
                 continue
-            found = search(new, depth)
+            found, more = search(new, depth)
             if found is not None:
                 return found
+            deeper = deeper or more
+        if not deeper:                            # every branch ended, none for want of depth
+            return None
     return None

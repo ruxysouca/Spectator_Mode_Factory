@@ -16,7 +16,7 @@ import time
 from urllib.parse import parse_qsl, unquote
 
 import baseline
-from deps import SearchLimit, bundle, valid
+from deps import Context, SearchLimit, bundle, valid
 from state import State
 from store import Store
 from vers import ECOSYSTEMS, VersionError, inside, is_id, is_name, parse
@@ -721,6 +721,7 @@ class Service:
         state = self.state
         started = time.monotonic()
         available = _Available(state)
+        contexts: dict[str, Context] = {}
         for (dep_id, adv_id), exposure in state.exp.items():
             dep = state.deps[dep_id]
             pk = (exposure.ecosystem, exposure.package)
@@ -743,8 +744,10 @@ class Service:
                 price = 1 if pk[0] == "plain" or (pk, key) not in groups else 0
                 if price > remaining:
                     continue
-                run = run or self._running(dep_id)
-                if valid(run, {**(mine or {}), pk: key}, state.req):
+                if dep_id not in contexts:
+                    contexts[dep_id] = Context(self._running(dep_id), state.req)
+                run = contexts[dep_id].running
+                if contexts[dep_id].valid({**(mine or {}), pk: key}):
                     return True
             if time.monotonic() - started > VERIFY_SECONDS:
                 return False
