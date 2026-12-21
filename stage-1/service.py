@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import threading
 from urllib.parse import parse_qsl, unquote
 
@@ -278,7 +279,8 @@ def parse_json(raw: bytes):
 
 
 def valid_key(key) -> bool:
-    return key is not None and 1 <= len(key) <= 200 and all(32 <= ord(c) < 127 for c in key)
+    """Spec §12 limits only the length: 1 to 200 characters."""
+    return key is not None and 1 <= len(key) <= 200
 
 
 class Service:
@@ -410,7 +412,7 @@ class Service:
         body = parse_json(raw)
         event = VALIDATORS[route](body)
         if not valid_key(idem_key):
-            raise Invalid("Idempotency-Key must be 1 to 200 printable characters")
+            raise Invalid("Idempotency-Key must be 1 to 200 characters")
         scope = caller[0] if caller[0] != "team" else "team:" + caller[1]
         bodyhash = hashlib.sha256(canonical(body).encode()).hexdigest()
         known = self.idem.get((scope, idem_key))
@@ -515,10 +517,18 @@ class Service:
                 plan = self._run_planner(_planner, day, slots)
                 if self._verify_plan(day, slots, plan):
                     return plan
-            except Exception:  # pylint: disable=broad-except
-                pass
-        plan = self._run_planner(baseline, day, slots)
-        return plan
+                self._warn(f"planner broke rule 3 or 4 on day {day} (slots {slots}); "
+                           "using the baseline policy")
+            except Exception as err:  # pylint: disable=broad-except
+                self._warn(f"planner raised {type(err).__name__}: {err} on day {day}; "
+                           "using the baseline policy")
+        else:
+            self._warn("planner module unavailable; using the baseline policy")
+        return self._run_planner(baseline, day, slots)
+
+    @staticmethod
+    def _warn(message: str) -> None:
+        print(f"[plan-fallback] {message}", file=sys.stderr, flush=True)
 
     def _verify_plan(self, day, slots, plan) -> bool:
         """Rules 3 and 4 of spec §1 for a candidate plan."""
