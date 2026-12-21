@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import bisect
 
+from deps import via
 from vers import fix_days, inside, parse
 
 EXPLOITED_FACTOR = 10
@@ -20,7 +21,7 @@ class StateError(Exception):
 
 class Dep:
     __slots__ = ("deployment_id", "team_id", "criticality", "windows", "pkgs", "last_scan_day",
-                 "freezes")
+                 "freezes", "via", "scans", "crit_hist", "win_hist")
 
     def __init__(self, deployment_id, team_id, criticality, windows):
         self.deployment_id = deployment_id
@@ -30,6 +31,12 @@ class Dep:
         self.pkgs: dict[tuple, tuple] = {}        # (ecosystem, package) -> (text, version key)
         self.last_scan_day = None
         self.freezes: list[tuple] = []            # [(from, until)]
+        self.via: dict[tuple, tuple] = {}         # package -> names of the top-level packages
+        # What the deployment looked like, for reads of the past: each list holds
+        # (day, value) in day order, the value being the one in force from the end of that day.
+        self.scans: list[tuple] = []              # (day, pkgs) of each scan
+        self.crit_hist: list[tuple] = [(0, criticality)]
+        self.win_hist: list[tuple] = [(0, tuple(windows))]
 
     def frozen_on(self, day: int) -> bool:
         for start, until in self.freezes:
@@ -44,6 +51,24 @@ class Dep:
             "packages": [{"ecosystem": p[0], "package": p[1], "version": self.pkgs[p][0]}
                          for p in sorted(self.pkgs)],
             "last_scan_day": self.last_scan_day,
+        }
+
+    @staticmethod
+    def _at(history, day):
+        """The value in force at the end of `day` (the history starts at day 0)."""
+        return history[bisect.bisect_right(history, day, key=lambda item: item[0]) - 1][1]
+
+    def record_at(self, day: int) -> dict:
+        """The deployment as it stood at the end of `day`."""
+        i = bisect.bisect_right(self.scans, day, key=lambda item: item[0]) - 1
+        scan_day, pkgs = self.scans[i] if i >= 0 else (None, {})
+        return {
+            "deployment_id": self.deployment_id, "team_id": self.team_id,
+            "criticality": self._at(self.crit_hist, day),
+            "windows": list(self._at(self.win_hist, day)),
+            "packages": [{"ecosystem": p[0], "package": p[1], "version": pkgs[p][0]}
+                         for p in sorted(pkgs)],
+            "last_scan_day": scan_day,
         }
 
 
@@ -77,12 +102,24 @@ class Adv:
 
 
 class Exposure:
-    __slots__ = ("ecosystem", "package", "version", "opened_day", "fix_by", "late")
+    __slots__ = ("ecosystem", "package", "version", "via", "opened_day", "fix_by", "late",
+                 "closed_day", "hist")
 
-    def __init__(self, ecosystem, package, version, opened_day, fix_by, late):
+    def __init__(self, ecosystem, package, version, via, opened_day, fix_by, late):
         self.ecosystem, self.package, self.version = ecosystem, package, version
+        self.via = via                             # names of the top-level packages
         self.opened_day, self.fix_by = opened_day, fix_by
         self.late = late                           # highest accepted day > fix_by
+        self.closed_day = None                     # the day it stopped holding
+        self.hist = None      # None until version or via change: [(day, version, via)]
+
+    def at(self, day: int):
+        """(version, via) at the end of `day`, which is inside the exposure's life."""
+        hist = self.hist
+        if hist is None:
+            return self.version, self.via
+        entry = hist[bisect.bisect_right(hist, day, key=lambda item: item[0]) - 1]
+        return entry[1], entry[2]
 
 
 class State:
@@ -104,6 +141,8 @@ class State:
         self.advs: dict[str, Adv] = {}
         self.adv_by_pkg: dict[tuple, list] = {}
         self.running: dict[tuple, set] = {}           # package -> deployment ids running it
+        # what each release requires: (package, version key) -> ((package, low, high), ...)
+        self.req: dict[tuple, tuple] = {}
         self.exp: dict[tuple, Exposure] = {}
         self.fix_by: dict[tuple, int] = {}            # (deployment, advisory) -> fix-by day
         self.dep_exp: dict[str, dict] = {}            # deployment -> {advisory -> Exposure}
@@ -120,6 +159,13 @@ class State:
         self.by_fix: dict[int, set] = {}              # fix_by -> keys of exposures with it
         self.fix_sorted: list[int] = []               # distinct fix_by values, ascending
         self.plans: dict[int, tuple] = {}   # day -> (slots, [(dep, ecosystem, pkg, version)])
+        # Reading the past: exposures that closed, by deployment and advisory (a closed
+        # exposure may open again as a new one), and the summary at the end of each day the
+        # service moved past (see `_advance`).
+        self.past: dict[str, dict] = {}
+        self.snap_days: list[int] = []
+        self.snaps: list[tuple] = []
+        self.floor = 0                                # earliest day `as_of` may name
 
     # ---- tokens --------------------------------------------------------------------------
 
@@ -139,7 +185,8 @@ class State:
     def _open(self, dep_id, adv, version_text, day) -> None:
         fix_by = day + fix_days(adv.severity)
         late = self.hw > fix_by
-        exposure = Exposure(adv.ecosystem, adv.package, version_text, day, fix_by, late)
+        exposure = Exposure(adv.ecosystem, adv.package, version_text,
+                            self.deps[dep_id].via.get(adv.pk, ()), day, fix_by, late)
         key = (dep_id, adv.advisory_id)
         self.exp[key] = exposure
         self.fix_by[key] = fix_by
@@ -156,9 +203,11 @@ class State:
             bisect.insort(self.fix_sorted, fix_by)
         bucket.add(key)
 
-    def _close(self, dep_id, advisory_id) -> None:
+    def _close(self, dep_id, advisory_id, day) -> None:
         key = (dep_id, advisory_id)
         exposure = self.exp.pop(key)
+        exposure.closed_day = day
+        self.past.setdefault(dep_id, {}).setdefault(advisory_id, []).append(exposure)
         del self.fix_by[key]
         adv = self.advs[advisory_id]
         held = self.dep_exp[dep_id]
@@ -174,9 +223,15 @@ class State:
         self.by_fix[exposure.fix_by].discard(key)
 
     def _advance(self, day: int) -> None:
-        """Raise the highest accepted day: exposures whose fix-by day it passes turn overdue."""
-        low = bisect.bisect_left(self.fix_sorted, self.hw)
+        """Raise the highest accepted day: exposures whose fix-by day it passes turn overdue.
+        What the fleet looked like when the old day ended is kept for reads of the past: the
+        summary then, and for each fix-by day the move passes, the running totals of the
+        overdue exposures and of the risk they add (their weight rises by four times)."""
+        old = self.hw
+        low = bisect.bisect_left(self.fix_sorted, old)
         high = bisect.bisect_left(self.fix_sorted, day)
+        base = self.summary()
+        flips, count, extra = [], 0, 0
         for fix_by in self.fix_sorted[low:high]:
             for key in self.by_fix[fix_by]:
                 exposure = self.exp[key]
@@ -186,6 +241,11 @@ class State:
                 units[1] += unit
                 exposure.late = True
                 self.n_overdue += 1
+                count += 1
+                extra += self.deps[key[0]].criticality * unit * (OVERDUE_FACTOR - 1)
+            flips.append((fix_by, count, extra))
+        self.snap_days.append(old)
+        self.snaps.append((day, base, [f[0] for f in flips], flips))
         self.hw = day
 
     # ---- the one mutation ----------------------------------------------------------------
@@ -204,6 +264,13 @@ class State:
             raise StateError("duplicate release")
         released[key] = ev["version"]
         bisect.insort(self.rel_sorted.setdefault(pk, []), key)
+        requires = ev.get("requires")             # a stage-2 log has none: nothing is required
+        if requires:
+            self.req[(pk, key)] = tuple(
+                ((pk[0], r["package"]),
+                 None if r["range"]["introduced"] is None else parse(pk[0], r["range"]["introduced"]),
+                 None if r["range"]["fixed"] is None else parse(pk[0], r["range"]["fixed"]))
+                for r in requires)
 
     def _apply_yank(self, ev) -> None:
         pk = (ev.get("ecosystem", "plain"), ev["package"])
@@ -252,13 +319,25 @@ class State:
             if vt not in self.rel_text.get(pk, ()) or pk in new:
                 raise StateError("bad scan")
             new[pk] = (version_text, vt)
-        for package in dep.pkgs:
+        day = ev["day"]
+        old = dep.pkgs
+        for package in old:
             if package not in new:
                 self.running[package].discard(dep.deployment_id)
         for package in new:
             self.running.setdefault(package, set()).add(dep.deployment_id)
+        for package, value in new.items():             # share what a rescan left as it was
+            if old.get(package) == value:
+                new[package] = old[package]
+        if new == old:
+            new = old
         dep.pkgs = new
-        dep.last_scan_day = ev["day"]
+        dep.last_scan_day = day
+        if dep.scans and dep.scans[-1][0] == day:
+            dep.scans[-1] = (day, new)
+        else:
+            dep.scans.append((day, new))
+        dep.via = via({pk: value[1] for pk, value in new.items()}, self.req)
         held = self.dep_exp.get(dep.deployment_id)
         if held:
             for advisory_id in list(held):
@@ -266,23 +345,47 @@ class State:
                 adv = self.advs[advisory_id]
                 now = new.get(adv.pk)
                 if now is not None and inside(now[1], adv.ranges_t):
-                    exposure.version = now[0]
+                    self._set(exposure, day, now[0], dep.via[adv.pk])
                 else:
-                    self._close(dep.deployment_id, advisory_id)
+                    self._close(dep.deployment_id, advisory_id, day)
         for pk, (version_text, vt) in new.items():
             for advisory_id in self.adv_by_pkg.get(pk, ()):
                 if (dep.deployment_id, advisory_id) in self.exp:
                     continue
                 adv = self.advs[advisory_id]
                 if inside(vt, adv.ranges_t):
-                    self._open(dep.deployment_id, adv, version_text, ev["day"])
+                    self._open(dep.deployment_id, adv, version_text, day)
+
+    @staticmethod
+    def _set(exposure, day, version, via) -> None:
+        """The exposure now shows `version` and `via`; remember what it showed before."""
+        if exposure.version == version and exposure.via == via:
+            return
+        hist = exposure.hist
+        if hist is None:
+            hist = exposure.hist = [(exposure.opened_day, exposure.version, exposure.via)]
+        if hist[-1][0] == day:
+            hist[-1] = (day, version, via)
+        else:
+            hist.append((day, version, via))
+        exposure.version, exposure.via = version, via
 
     def _apply_change(self, ev) -> None:
         dep = self.deps[ev["deployment_id"]]
+        day = ev["day"]
         if "criticality" in ev:
             dep.criticality = ev["criticality"]
+            self._remember(dep.crit_hist, day, dep.criticality)
         if "windows" in ev:
             dep.windows = list(ev["windows"])
+            self._remember(dep.win_hist, day, tuple(dep.windows))
+
+    @staticmethod
+    def _remember(history, day, value) -> None:
+        if history[-1][0] == day:
+            history[-1] = (day, value)
+        else:
+            history.append((day, value))
 
     def _apply_token(self, ev) -> None:
         token = ev["token"]
@@ -316,10 +419,35 @@ class State:
         adv = self.advs[key[1]]
         return {
             "deployment_id": key[0], "advisory_id": key[1], "ecosystem": exposure.ecosystem,
-            "package": exposure.package, "version": exposure.version, "opened_day": exposure.opened_day,
-            "fix_by": exposure.fix_by, "exploited": adv.exploited_day is not None,
-            "overdue": exposure.late,
+            "package": exposure.package, "version": exposure.version, "via": list(exposure.via),
+            "opened_day": exposure.opened_day, "fix_by": exposure.fix_by,
+            "exploited": adv.exploited_day is not None, "overdue": exposure.late,
         }
+
+    def exposure_row_at(self, key, exposure: Exposure, day: int) -> dict:
+        """The exposure as it stood at the end of `day`."""
+        version, via = exposure.at(day)
+        exploited_day = self.advs[key[1]].exploited_day
+        return {
+            "deployment_id": key[0], "advisory_id": key[1], "ecosystem": exposure.ecosystem,
+            "package": exposure.package, "version": version, "via": list(via),
+            "opened_day": exposure.opened_day, "fix_by": exposure.fix_by,
+            "exploited": exploited_day is not None and exploited_day <= day,
+            "overdue": day > exposure.fix_by,
+        }
+
+    def summary_at(self, day: int) -> dict:
+        """The summary of the fleet as it stood at the end of `day`, 0 up to the highest
+        accepted day: the live one for that day, a kept one for any earlier day."""
+        if day >= self.hw:
+            return self.summary()
+        i = bisect.bisect_right(self.snap_days, day) - 1
+        _, base, fixes, flips = self.snaps[i]
+        j = bisect.bisect_left(fixes, day)
+        count, extra = (flips[j - 1][1], flips[j - 1][2]) if j else (0, 0)
+        return {"day": day, "open_exposures": base["open_exposures"],
+                "overdue": base["overdue"] + count, "exploited_open": base["exploited_open"],
+                "risk": base["risk"] + extra}
 
     def weight(self, key, exposure: Exposure, day: int) -> int:
         adv = self.advs[key[1]]
@@ -350,7 +478,17 @@ class State:
         return {"day": self.hw, "open_exposures": len(self.exp), "overdue": overdue,
                 "exploited_open": exploited, "risk": risk}
 
-    def exposure_page(self, team_id, deployment_id, after, limit, ecosystem=None):
+    def _open_at(self, dep_id, advisory_id, day):
+        """The exposure of the deployment to the advisory that was open at the end of `day`."""
+        current = self.dep_exp.get(dep_id, {}).get(advisory_id)
+        if current is not None and current.opened_day <= day:
+            return current
+        for exposure in self.past.get(dep_id, {}).get(advisory_id, ()):
+            if exposure.opened_day <= day < exposure.closed_day:
+                return exposure
+        return None
+
+    def exposure_page(self, team_id, deployment_id, after, limit, ecosystem=None, as_of=None):
         """(rows, has_more): open exposures visible to `team_id` (None: all), optionally of one
         deployment and of one ecosystem, strictly after the cursor pair `after`, at most
         `limit` of them."""
@@ -361,10 +499,18 @@ class State:
         else:
             order = self.dep_order
         start = bisect.bisect_left(order, after[0]) if after is not None else 0
+        past = as_of is not None and as_of < self.hw
         rows = []
         for i in range(start, len(order)):
             dep_id = order[i]
             held = self.dep_exp.get(dep_id)
+            if past:
+                found = {}
+                for advisory_id in {*(held or ()), *self.past.get(dep_id, ())}:
+                    exposure = self._open_at(dep_id, advisory_id, as_of)
+                    if exposure is not None:
+                        found[advisory_id] = exposure
+                held = found
             if not held:
                 continue
             advisory_ids = sorted(held)
@@ -375,10 +521,12 @@ class State:
                     continue
                 if len(rows) == limit:
                     return rows, True
-                rows.append(self.exposure_row((dep_id, advisory_id), held[advisory_id]))
+                rows.append(self.exposure_row_at((dep_id, advisory_id), held[advisory_id], as_of)
+                            if past else self.exposure_row((dep_id, advisory_id), held[advisory_id]))
         return rows, False
 
-    def export_exposures(self, with_ecosystem: bool = True) -> list:
+    def export_exposures(self, with_ecosystem: bool = True, with_via: bool = True) -> list:
+        """The open exposures as an export lists them; the older formats lack some fields."""
         rows = []
         for dep_id in self.dep_order:
             held = self.dep_exp.get(dep_id)
@@ -386,5 +534,7 @@ class State:
                 row = self.exposure_row((dep_id, advisory_id), held[advisory_id])
                 if not with_ecosystem:               # the shape a stage-1 export recorded
                     del row["ecosystem"]
+                if not with_via:                     # stage 2 recorded no `via`
+                    del row["via"]
                 rows.append(row)
         return rows

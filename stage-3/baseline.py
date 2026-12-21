@@ -1,4 +1,4 @@
-"""The starting policy (§14 of stage 1, as adapted in stage 2) behind the planner interface.
+"""The starting policy (§14 of stage 1, as adapted in stages 2 and 3) behind the planner interface.
 
 Used by the service when `planner.py` is missing, raises, or returns a plan that breaks rules
 3 and 4 of §1. It declares the same types and `plan` signature as `planner.py`.
@@ -11,12 +11,20 @@ Inputs (all read-only):
   advisories   {advisory_id: Advisory(package, ranges, severity, likelihood, exploited_day)}
                package: (ecosystem, package); ranges: ((introduced key|None, fixed key|None), ...)
   fix_by       {(deployment_id, advisory_id): fix-by day} for every open exposure not frozen
+  requires     {(package, version key): ((required package, introduced key|None, fixed key|None),
+               ...)} for every release; a release missing from it requires nothing
 Output: [Upgrade(deployment_id, (ecosystem, package), version key)]; the service maps the key
 back to the release as it was released.
 """
 from __future__ import annotations
 
+import bisect
+import time
 from dataclasses import dataclass
+
+from deps import Context, SearchLimit, bundle
+
+WORK_SECONDS = 0.6          # past this, only the walks that cost nothing to search go on
 
 
 @dataclass(frozen=True)
@@ -49,50 +57,109 @@ def _inside(version, ranges) -> bool:
     return False
 
 
-def open_for_upgrades(deployment, day) -> bool:
-    """Spec rule 3: the day is in the windows (the service already left out frozen ones)."""
-    return day % 7 in deployment.windows
+def _weight(dep, adv, day, due) -> int:
+    weight = dep.criticality * adv.severity
+    if adv.exploited_day is not None and adv.exploited_day <= day:
+        weight *= 10
+    if day > due:
+        weight *= 5
+    return weight
 
 
-def plan(day, slots, deployments, releases, advisories, fix_by) -> list:
-    """Rank open exposures on upgradable deployments by weight and walk the list. For each
-    deployment and package without an upgrade yet, take the oldest newer release outside
-    every range of the ranked advisory that keeps the plan within `slots` slots (an upgrade
-    of a plain package takes a slot of its own; upgrades of one other package to one version
-    share a slot). An exposure no such release closes is passed over."""
+def plan(day, slots, deployments, releases, advisories, fix_by, requires) -> list:
+    """Rank the open exposures of the deployments open on `day` by weight and walk the list.
+    For each deployment and package without an upgrade yet, take the oldest newer release
+    outside every range of the ranked advisory that rule 3 lets join the plan and that keeps
+    the plan within `slots` slots (an upgrade of a plain package takes a slot of its own;
+    upgrades of one other package to one version share a slot). An exposure no such release
+    closes is passed over. Walk again after a walk that added an upgrade. After a walk that
+    added nothing, take the first exposure on the list that a set of upgrades of its
+    deployment, which rule 3 allows to join the plan together, would close, add such a set
+    with the fewest upgrades and walk again; stop when there is none."""
+    started = time.monotonic()
+    cutoff = getattr(releases, "deadline", None)      # a deps.Shared brings the request's own
     ranked = []
     for (dep_id, adv_id), due in fix_by.items():
         dep = deployments.get(dep_id)
         adv = advisories.get(adv_id)
-        if dep is None or adv is None or not open_for_upgrades(dep, day):
+        if dep is None or adv is None or day % 7 not in dep.windows or adv.package not in dep.packages:
             continue
-        if adv.package not in dep.packages:
-            continue
-        weight = dep.criticality * adv.severity
-        if adv.exploited_day is not None and adv.exploited_day <= day:
-            weight *= 10
-        if day > due:
-            weight *= 5
-        ranked.append((-weight, dep_id, adv_id))
+        ranked.append((-_weight(dep, adv, day, due), dep_id, adv_id))
     ranked.sort()
-    chosen, seen, groups, used = [], set(), set(), 0
-    for _, dep_id, adv_id in ranked:
-        adv = advisories[adv_id]
-        pk = adv.package
-        if (dep_id, pk) in seen:
-            continue
-        running = deployments[dep_id].packages[pk]
-        for candidate in releases.get(pk, ()):
-            if candidate <= running or _inside(candidate, adv.ranges):
-                continue
-            group = (pk, candidate)
-            extra = 1 if (pk[0] == "plain" or group not in groups) else 0
-            if used + extra > slots:
-                continue
-            seen.add((dep_id, pk))
+    chosen: dict[str, dict] = {}          # deployment -> {package: version key}
+    groups: set = set()                   # non-plain (package, version key) already paid
+    used = 0
+    order: list = []                      # the upgrades in the order they were added
+    contexts: dict[str, Context] = {}
+    revision: dict[str, int] = {}         # how many times a deployment's upgrades changed
+    refused: dict[tuple, tuple] = {}      # an exposure passed over, and what the plan was then
+
+    def context(dep_id) -> Context:
+        found = contexts.get(dep_id)
+        if found is None:
+            found = contexts[dep_id] = Context(deployments[dep_id].packages, requires)
+        return found
+
+    def cost(pk, key) -> int:
+        return 1 if pk[0] == "plain" or (pk, key) not in groups else 0
+
+    def add(dep_id, changes) -> None:
+        nonlocal used
+        for pk, key in changes.items():
+            used += cost(pk, key)
             if pk[0] != "plain":
-                groups.add(group)
-            used += extra
-            chosen.append(Upgrade(dep_id, pk, candidate))
+                groups.add((pk, key))
+            chosen.setdefault(dep_id, {})[pk] = key
+            order.append(Upgrade(dep_id, pk, key))
+        revision[dep_id] = revision.get(dep_id, 0) + 1
+
+    def closers(dep_id, adv, pk):
+        running = deployments[dep_id].packages[pk]
+        keys = releases.get(pk, ())
+        return [k for k in keys[bisect.bisect_right(keys, running):] if not _inside(k, adv.ranges)]
+
+    while True:
+        added = False
+        for _, dep_id, adv_id in ranked:
+            pk = advisories[adv_id].package
+            mine = chosen.get(dep_id)
+            if mine is not None and pk in mine:
+                continue
+            state = (revision.get(dep_id, 0), len(groups))
+            if refused.get((dep_id, adv_id)) == state:   # nothing it depends on has changed
+                continue
+            check = context(dep_id)
+            for key in closers(dep_id, advisories[adv_id], pk):
+                if used + cost(pk, key) <= slots and check.valid({**(mine or {}), pk: key}):
+                    add(dep_id, {pk: key})
+                    added = True
+                    break
+            else:
+                refused[(dep_id, adv_id)] = state
+        if added:
+            continue
+        found = None
+        failed: set = set()
+        for _, dep_id, adv_id in ranked:
+            if time.monotonic() - started > WORK_SECONDS or \
+                    (cutoff is not None and time.monotonic() > cutoff):
+                break
+            pk = advisories[adv_id].package
+            mine = chosen.get(dep_id) or {}
+            if pk in mine:
+                continue
+            targets = tuple(closers(dep_id, advisories[adv_id], pk))
+            if not targets or (dep_id, pk, targets) in failed:
+                continue
+            try:
+                found = bundle(deployments[dep_id].packages, mine, pk, targets, releases,
+                               requires, groups, slots - used)
+            except SearchLimit:             # no answer: the walk goes on, the plan may be underfilled
+                found = None
+            if found is not None:
+                add(dep_id, found)
+                break
+            failed.add((dep_id, pk, targets))
+        if found is None:
             break
-    return chosen
+    return order
