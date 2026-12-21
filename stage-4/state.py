@@ -216,10 +216,16 @@ class View:
     """What the service knew at the end of day `known`, for reads of day `as_of` (<= known):
     the deployments rebuilt without the late scans that came after it, and the advisories
     whose exploit flag, sent after it, is not known yet."""
-    __slots__ = ("lanes", "noflag")
+    __slots__ = ("excluded", "noflag", "state")
 
-    def __init__(self, lanes, noflag):
-        self.lanes, self.noflag = lanes, noflag
+    def __init__(self, state, excluded, noflag):
+        self.state, self.excluded, self.noflag = state, excluded, noflag
+
+    def lane(self, dep_id):
+        """The deployment as it was known (a `Lane`, built on first use), or None when no scan
+        that came in after `known` changes it."""
+        marks = self.excluded.get(dep_id)
+        return None if marks is None else self.state.fork(dep_id, marks)
 
 
 class State:
@@ -260,10 +266,15 @@ class State:
         # The summary: for each day, how the totals change from the end of it on.
         self.deltas: dict[int, list] = {}
         self._sums = None
+        self.bulk = False                             # a log is being replayed (see `replay`)
         # What reads of a day known earlier need: the late scans and backdated flags, in the
         # order accepted, with the knowledge day each came in on.
         self.late_scans: list[tuple] = []             # (K, seq, deployment, day)
         self.late_K: list[int] = []
+        # what each late scan changed of its deployment's exposures: (removed, added), each a
+        # list of (deployment, advisory, opened, closed); and the longest any came in late
+        self.late_recs: list[tuple] = []
+        self.max_lag = 0
         self.flags_back: list[tuple] = []             # (K, advisory, since)
         self.flag_K: list[int] = []
         self.views: OrderedDict = OrderedDict()
@@ -308,7 +319,7 @@ class State:
         """What an exposure open from day `opened` until day `closed_day` (None: still open)
         adds to the summary of each day: the points where its overdue state, weight or
         acceptance change, and its end."""
-        if closed_day is not None and closed_day <= opened:
+        if self.bulk or (closed_day is not None and closed_day <= opened):
             return
         dep = self.deps[dep_id]
         acc = self.acc.get((dep_id, adv.advisory_id))
@@ -350,6 +361,26 @@ class State:
                 row = deltas[closed_day] = [0, 0, 0, 0]
             for i in range(4):
                 row[i] -= sign * previous[i]
+        self._sums = None
+
+    def replay(self, events, check=None) -> None:
+        """Apply a log (`check`, if given, is called on each event first). The summary is not
+        kept up with each event: it is built once from the exposures at the end, which is
+        what keeping it up comes to."""
+        self.bulk = True
+        try:
+            for event in events:
+                if check is not None:
+                    check(event)
+                self.apply(event)
+        finally:
+            self.bulk = False
+        self.deltas = {}
+        for dep_id, dep in self.deps.items():
+            for advisory_id, lst in dep.eps.items():
+                adv = self.advs[advisory_id]
+                for ep in lst:
+                    self._span(dep_id, adv, ep.opened_day, ep.closed_day, 1)
         self._sums = None
 
     def _prefix(self):
@@ -430,21 +461,39 @@ class State:
     # one moment of a deployment: a scan, or a change to an advisory
 
     def _scan_moment(self, lane, dep_id, day, key, new, mode) -> None:
+        """The deployment now runs `new`. Only the exposures to advisories of a package whose
+        version, or the packages that reach it, changed can differ from what they were."""
+        old, old_via = lane.pkgs, lane.via
+        if new is old:
+            return
         lane.pkgs = new
-        lane.via = via({pk: value[1] for pk, value in new.items()}, self.req)
+        lane.via = new_via = via({pk: value[1] for pk, value in new.items()}, self.req)
+        changed = {pk for pk in old if pk not in new}
+        for pk, value in new.items():
+            was = old.get(pk)
+            if (was is not value and was != value) or old_via.get(pk) != new_via[pk]:
+                changed.add(pk)
         held = lane.open
         advs = self.advs
+        by_pkg = self.adv_by_pkg
         if held:
-            for advisory_id in list(held):
-                adv = advs[advisory_id]
-                now = new.get(adv.pk)
-                ranges = self._rng_at(adv, key)
-                if now is not None and ranges is not None and inside(now[1], ranges):
-                    self._set(held[advisory_id], day, now[0], lane.via[adv.pk])
-                else:
-                    self._close_ep(lane, dep_id, adv, day, mode)
-        for pk, (text, vt) in new.items():
-            for advisory_id in self.adv_by_pkg.get(pk, ()):
+            for pk in changed:
+                now = new.get(pk)
+                for advisory_id in by_pkg.get(pk, ()):
+                    if advisory_id not in held:
+                        continue
+                    adv = advs[advisory_id]
+                    ranges = self._rng_at(adv, key)
+                    if now is not None and ranges is not None and inside(now[1], ranges):
+                        self._set(held[advisory_id], day, now[0], new_via[pk])
+                    else:
+                        self._close_ep(lane, dep_id, adv, day, mode)
+        for pk in changed:
+            entry = new.get(pk)
+            if entry is None:
+                continue
+            text, vt = entry
+            for advisory_id in by_pkg.get(pk, ()):
                 if advisory_id in held:
                     continue
                 adv = advs[advisory_id]
@@ -537,15 +586,6 @@ class State:
             else:
                 self._adv_moment(lane, dep_id, subject, ranges, day, mode)
 
-    def _unindex_dep(self, dep_id, dep) -> None:
-        for advisory_id in list(dep.open):
-            self._unindex(dep_id, advisory_id)
-        self.dep_exp.pop(dep_id, None)
-
-    def _reindex_dep(self, dep_id, dep) -> None:
-        for advisory_id, ep in dep.open.items():
-            self._index(dep_id, self.advs[advisory_id], ep)
-
     def _late_scan(self, dep, new, day) -> None:
         """A scan dated before the highest accepted day: it takes its place among the
         deployment's scans and everything from its day on is worked out again."""
@@ -563,15 +603,27 @@ class State:
                         found[key] = found.get(key, 0) + 1
             return found
         before = touched()
-        self._unindex_dep(dep_id, dep)
+        held = dict(dep.open)
         self._truncate(dep, day, False)
         self._replay(dep, dep_id, dep.scans, day, 0)
-        self._reindex_dep(dep_id, dep)
+        for advisory_id, ep in held.items():          # only the exposures that are not the
+            if dep.open.get(advisory_id) is not ep:   # same ones any more leave the indexes
+                self._unindex(dep_id, advisory_id)
+        for advisory_id, ep in dep.open.items():
+            if held.get(advisory_id) is not ep:
+                self._index(dep_id, self.advs[advisory_id], ep)
+        if dep.open:
+            self.dep_exp[dep_id] = dep.open
         after = touched()
+        removed, added = [], []
         for key in before.keys() | after.keys():     # the summary is told only of the
             change = after.get(key, 0) - before.get(key, 0)   # exposures that changed
             if change:
                 self._span(dep_id, self.advs[key[0]], key[1], key[2], change)
+                (added if change > 0 else removed).extend(
+                    [(dep_id, key[0], key[1], key[2])] * abs(change))
+        self.late_recs.append((removed, added))
+        self.max_lag = max(self.max_lag, self.hw - day)
         for pk in old_pkgs:
             if pk not in dep.pkgs:
                 self.running[pk].discard(dep_id)
@@ -815,32 +867,44 @@ class State:
         found = self.views.get(stamp)
         if found is not None:
             return found
-        excluded: dict[str, list] = {}
-        for _, seq, dep_id, day in self.late_scans[bisect.bisect_right(self.late_K, known):]:
-            if day <= as_of:
-                excluded.setdefault(dep_id, []).append((day, seq))
-        lanes = {}
-        for dep_id, drops in excluded.items():
-            marks = frozenset(seq for _, seq in drops)
-            lane = self.lanes.get((dep_id, marks))
-            if lane is None:
-                dep = self.deps[dep_id]
-                first = min(day for day, _ in drops)
-                lane = self._truncate(dep, first, True)       # what held before day `first`
-                scans = [scan for scan in dep.scans if scan[1] not in marks]
-                self._replay(lane, dep_id, scans, first, 0)
-                self.lanes[(dep_id, marks)] = lane
-                if len(self.lanes) > 400:
-                    self.lanes.popitem(last=False)
-            lanes[dep_id] = lane
+        marks: dict[str, set] = {}
+        for _, seq, dep_id, day in self._late_after(as_of, known):
+            marks.setdefault(dep_id, set()).add(seq)
         noflag = frozenset(
             advisory_id for _, advisory_id, since in
             self.flags_back[bisect.bisect_right(self.flag_K, known):] if since <= as_of)
-        view = View(lanes, noflag)
+        view = View(self, {dep_id: frozenset(seqs) for dep_id, seqs in marks.items()}, noflag)
         self.views[stamp] = view
         if len(self.views) > 300:
             self.views.popitem(last=False)
         return view
+
+    def _late_window(self, as_of, known):
+        """The indexes (lo, hi) of the late scans that came in after `known` and can bear on
+        day `as_of`: none came in more than `max_lag` days after the day it carries."""
+        return (bisect.bisect_right(self.late_K, known),
+                bisect.bisect_right(self.late_K, as_of + self.max_lag))
+
+    def _late_after(self, as_of, known):
+        """The late scans that came in after `known`, dated no later than `as_of`."""
+        lo, hi = self._late_window(as_of, known)
+        return [late for late in self.late_scans[lo:hi] if late[3] <= as_of]
+
+    def fork(self, dep_id, marks) -> Lane:
+        """The deployment without the late scans `marks` (their `seq`s): what it held on every
+        day, as known before they came in."""
+        key = (dep_id, marks)
+        lane = self.lanes.get(key)
+        if lane is None:
+            dep = self.deps[dep_id]
+            first = min(scan[0] for scan in dep.scans if scan[1] in marks)
+            lane = self._truncate(dep, first, True)           # what held before day `first`
+            scans = [scan for scan in dep.scans if scan[1] not in marks]
+            self._replay(lane, dep_id, scans, first, 0)
+            self.lanes[key] = lane
+            if len(self.lanes) > 400:
+                self.lanes.popitem(last=False)
+        return lane
 
     # ---- reads ---------------------------------------------------------------------------
 
@@ -897,41 +961,49 @@ class State:
                 "exploited_open": total[2], "risk": total[3]}
 
     def _known_delta(self, day, known) -> tuple:
-        """What the summary of `day` differs by when only what was known after `known` counts."""
-        view = self._view(day, known)
+        """What the summary of `day` differs by when only what was known after `known` counts:
+        each late scan that came in later took the deployment's exposures from one set to
+        another (`late_recs`); taking them back, with the exposures held back from the
+        advisories whose exploit flag came in later, gives the difference."""
         change = [0, 0, 0, 0]
+        advs, deps, acc = self.advs, self.deps, self.acc
+        eval_ = self._eval
 
-        def add(vector, sign):
+        def add(dep_id, advisory_id, opened, closed, sign, flagged=True):
+            if opened > day or (closed is not None and closed <= day):
+                return
+            adv = advs[advisory_id]
+            vector = eval_(deps[dep_id], adv, opened, acc.get((dep_id, advisory_id)), day,
+                           adv.exploited_day if flagged else None)
             for i in range(4):
                 change[i] += sign * vector[i]
-        for dep_id, lane in view.lanes.items():
-            dep = self.deps[dep_id]
-            for advisory_id, lst in dep.eps.items():
-                for ep in lst:
-                    if ep.shown_on(day):
-                        adv = self.advs[advisory_id]
-                        add(self._eval(dep, adv, ep.opened_day,
-                                       self.acc.get((dep_id, advisory_id)), day,
-                                       adv.exploited_day), -1)
-            for advisory_id, lst in lane.eps.items():
-                for ep in lst:
-                    if ep.shown_on(day):
-                        adv = self.advs[advisory_id]
-                        add(self._eval(dep, adv, ep.opened_day,
-                                       self.acc.get((dep_id, advisory_id)), day,
-                                       None if advisory_id in view.noflag
-                                       else adv.exploited_day), 1)
-        for advisory_id in view.noflag:
-            adv = self.advs[advisory_id]
+        lo, hi = self._late_window(day, known)
+        taken = [(self.late_recs[i], self.late_scans[i][3]) for i in range(lo, hi)]
+        taken = [recs for recs, dated in taken if dated <= day]
+        for removed, added in taken:
+            for rec in added:
+                add(*rec, -1)
+            for rec in removed:
+                add(*rec, 1)
+        flagged = {advisory_id for _, advisory_id, since in
+                   self.flags_back[bisect.bisect_right(self.flag_K, known):] if since <= day}
+        for advisory_id in flagged:
+            # what the exposures to it were, as known: today's, less what the late scans
+            # added, plus what they removed; none of them exploited yet
             for dep_id in self.adv_deps.get(advisory_id, ()):
-                if dep_id in view.lanes:
-                    continue
-                dep = self.deps[dep_id]
-                for ep in dep.eps.get(advisory_id, ()):
+                for ep in deps[dep_id].eps.get(advisory_id, ()):
                     if ep.shown_on(day):
-                        acc = self.acc.get((dep_id, advisory_id))
-                        add(self._eval(dep, adv, ep.opened_day, acc, day, adv.exploited_day), -1)
-                        add(self._eval(dep, adv, ep.opened_day, acc, day, None), 1)
+                        add(dep_id, advisory_id, ep.opened_day, ep.closed_day, -1)
+                        add(dep_id, advisory_id, ep.opened_day, ep.closed_day, 1, False)
+            for removed, added in taken:
+                for rec in added:
+                    if rec[1] == advisory_id:
+                        add(*rec, 1)
+                        add(*rec, -1, False)
+                for rec in removed:
+                    if rec[1] == advisory_id:
+                        add(*rec, -1)
+                        add(*rec, 1, False)
         return tuple(change)
 
     def exposure_page(self, team_id, deployment_id, after, limit, ecosystem=None, as_of=None,
@@ -944,7 +1016,6 @@ class State:
         day = hw if as_of is None else as_of
         view = self._view(day, known) if known is not None and known < hw else None
         noflag = view.noflag if view is not None else _NONE
-        lanes = view.lanes if view is not None else _EMPTY
         if deployment_id is not None:
             order = [deployment_id]
         elif team_id is not None:
@@ -961,7 +1032,7 @@ class State:
         rows = []
         for i in range(start, len(order)):
             dep_id = order[i]
-            lane = lanes.get(dep_id)
+            lane = view.lane(dep_id) if view is not None else None
             if lane is None:
                 lane = self.deps[dep_id]
                 if mine is not None:
