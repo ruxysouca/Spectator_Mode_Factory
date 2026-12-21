@@ -1,13 +1,15 @@
-# Exposure — Stage 2
+# Exposure — Stage 3
 
 HTTP backend (Python 3.12 standard library, SQLite) that tracks what each deployment runs, which
 advisories it is exposed to, and which upgrades to make each day within the available slots.
 
-Stage 2 extends Stage 1 with package ecosystems (`plain`, `wren`, `heron`, `crane`), yanked
-releases, deployment freezes, import of Stage 1 exports, and a `GET /dashboard` page.
+Stage 3 extends Stage 2 (package ecosystems, yanks, freezes, dashboard) with release
+requirements and `via` on exposures, dependency-aware plans, `as_of` history reads, and import
+of stage-2 exports.
 
 - Build, start, configuration and limitations: see `RUN.md`.
 - Design: see `DESIGN.md`.
-- Files: `server.py` (HTTP), `service.py`, `state.py`, `store.py` (core and persistence),
-  `vers.py` (version parsing/ordering), `planner.py` (optimizer), `baseline.py` (reference
-  planner), `dashboard.py` (page), `tests/` and `test_*.py` (tests).
+- Files: `server.py` (HTTP), `service.py`, `state.py`, `store.py` (core, history and
+  persistence), `vers.py` (version parsing/ordering), `deps.py` (requirements, `via`, bundles),
+  `planner.py` (optimizer), `baseline.py` (reference planner), `dashboard.py` (page),
+  `tests/` and `test_*.py` (tests).

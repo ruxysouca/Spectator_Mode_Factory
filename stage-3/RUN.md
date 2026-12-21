@@ -1,12 +1,12 @@
-# Running Exposure (Stage 2)
+# Running Exposure (Stage 3)
 
 Requires Docker only. No outbound network is needed at run time (standard-library Python, no
 dependencies to download).
 
-## Build and start (one command, from `stage-2/`)
+## Build and start (one command, from `stage-3/`)
 
 ```
-docker build -t exposure-s2 . && docker run --rm -p 8080:8080 -e PORT=8080 -v exposure-s2-data:/data exposure-s2
+docker build -t exposure-s3 . && docker run --rm -p 8080:8080 -e PORT=8080 -v exposure-s3-data:/data exposure-s3
 ```
 
 Verify: `curl http://localhost:8080/health` returns `200`, and
@@ -22,46 +22,53 @@ Stop: `docker stop <container>` (SIGTERM; SIGKILL is also safe).
 | `PORT` | `8080` | TCP port, bound on `0.0.0.0` |
 | `DATA_DIR` | `/data` | directory holding the SQLite database (`exposure.db`) |
 
-## What Stage 2 adds
+## What the service does
 
-- **Ecosystems.** Packages are identified by `(ecosystem, name)`. Ecosystems are `plain`
-  (default when omitted), `wren`, `heron` and `crane`, each with its own version ordering;
-  an equivalent spelling of a version is the same version. Every package in a response carries
-  its `ecosystem`; `GET /exposures` accepts an `ecosystem` filter (invalid value: `422`).
-  A plan counts one slot per distinct (package, version) for non-plain ecosystems, so one
-  upgrade slot can serve several deployments.
-- **Yanks.** `POST /yanks` (feed token) withdraws a release: it is never chosen as a plan
-  target, while deployments may still report running it.
-- **Freezes.** Ops or the owning team can freeze a deployment for an inclusive day interval;
-  frozen deployments get no upgrades on those days.
-- **Import.** `POST /_test/import` accepts Stage 1 (v1) exports as well as v2 ones.
+- **Ecosystems** (`plain`, `wren`, `heron`, `crane`): a package is its ecosystem and name; each
+  ecosystem has its own version order; yanked releases and deployment freezes are honoured by
+  plans; upgrades of one non-plain package to one version share a slot.
+- **Requirements (stage 3).** A release may carry `requires` (up to 10 entries: another
+  package of the same ecosystem and a version range). Release records always show `requires`.
+  Every exposure carries `via`, the top-level packages that reach the exposed package.
+  Plans move a deployment's packages together so that every requirement of, and on, an
+  upgraded package holds; a plan takes fewer than `slots` slots only when no set of upgrades
+  of one deployment could still close an open exposure.
+- **History (stage 3).** `GET /exposures`, `GET /summary` and `GET /deployments/{id}` accept
+  `as_of` (a day from the history floor to the highest accepted day) and show the fleet as it
+  stood at the end of that day.
+- **Import (stage 3).** `POST /_test/import` accepts stage-3, stage-2 and stage-1 exports.
+  After a stage-2 import, `as_of` must be at least the highest day the export recorded.
 - **Dashboard.** `GET /dashboard` serves a single self-contained page (inline CSS/JS, no
-  external requests). Enter the ops token to view the summary and exposures.
+  external requests); enter the ops token to view the summary and exposures.
+
+If the optimizer ever returns an invalid plan, the service falls back to the reference planner
+and logs a `[plan-fallback]` line on stderr.
 
 ## Persistence
 
 All state lives in `/data` (declared as a `VOLUME`). Mount a named volume or host directory
-(`-v exposure-s2-data:/data`) to keep it across replaced containers. Without a mount, state is
+(`-v exposure-s3-data:/data`) to keep it across replaced containers. Without a mount, state is
 kept in the container's writable layer and survives `docker restart` / `docker kill` +
 `docker start` of the same container. Every response is committed to disk before it is sent.
 
-To start from scratch: `docker volume rm exposure-s2-data`.
+To start from scratch: `docker volume rm exposure-s3-data`.
 
 ## Restart check
 
 ```
-docker run -d --name exp -p 8080:8080 -e PORT=8080 -v exposure-s2-data:/data exposure-s2
+docker run -d --name exp -p 8080:8080 -e PORT=8080 -v exposure-s3-data:/data exposure-s3
 docker kill exp && docker start exp
 curl http://localhost:8080/health
 ```
 
 ## Tests
 
-From `stage-2/`: `python -m unittest discover -s tests` and `python -m unittest discover`
+From `stage-3/`: `python -m unittest discover -s tests` and `python -m unittest discover`
 (Python 3.12).
 
 ## Known limitation
 
-State access is serialised (as in Stage 1). 50 concurrent `POST /plans` on distinct days over
-a dense state take longer than 1 s in total, so the slowest of them can exceed the per-request
-timeout. Other request types stay well under 1 s with 50 in flight.
+State access is serialised, as in earlier stages. 50 simultaneous `POST /plans` on distinct
+days over a dense state (about 180k exposures) complete in roughly 2.7 to 3.6 s in total, so
+the later ones in the burst exceed the 1 s request limit. Plans on the same day, reads, scans
+and summaries stay well under 1 s with 50 in flight.
