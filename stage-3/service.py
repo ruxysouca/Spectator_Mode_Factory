@@ -39,9 +39,11 @@ FORMAT = "exposure-state"
 FORMAT_VERSION = 3                       # versions 1 and 2 are the earlier stages' formats
 IMPORTABLE_VERSIONS = (1, 2, 3)
 MAX_REQUIRES = 10
-PLAN_SECONDS = 0.5                       # how long a plan request searches for proofs (rule 4)
-GRACE_SECONDS = 0.1                      # what the baseline may still search after the planner failed
-FILL_SECONDS = 0.15                      # how long filling the slots of an unproven plan may take
+PLAN_SECONDS = 0.30                      # how long a plan request searches for proofs (rule 4)
+GRACE_SECONDS = 0.08                     # what the baseline may still search after the planner failed
+FILL_SECONDS = 0.08                      # how long filling the slots of an unproven plan may take
+REQUEST_SECONDS = 0.45                   # a request's whole budget: past it a fill gets MIN_FILL only
+MIN_FILL_SECONDS = 0.02
 
 
 class HttpError(Exception):
@@ -654,14 +656,15 @@ class Service:
         time or nodes, which is not a "no") is filled up with upgrades that rule 3 allows until
         it uses every slot: a plan that uses all its slots satisfies rule 4 whatever else could
         have been added."""
-        shared = self._shared(time.monotonic() + PLAN_SECONDS)
+        started = time.monotonic()
+        shared = self._shared(started + PLAN_SECONDS)
         verdict = False
         if _planner is not None:
             try:
                 plan = self._run_planner(_planner, day, slots, shared)
                 verdict = self._verify_plan(day, slots, plan, shared)
                 if verdict is not False:
-                    return plan if verdict else self._fill(day, slots, plan)
+                    return plan if verdict else self._fill(day, slots, plan, started)
                 self._warn(f"planner broke rule 3 or 4 on day {day} (slots {slots}); "
                            "using the baseline policy")
             except Exception as err:  # pylint: disable=broad-except
@@ -673,7 +676,7 @@ class Service:
             shared.deadline = max(shared.deadline, time.monotonic() + GRACE_SECONDS)
         plan = self._run_planner(baseline, day, slots, shared)
         if self._verify_plan(day, slots, plan, shared) is None:
-            return self._fill(day, slots, plan)
+            return self._fill(day, slots, plan, started)
         return plan
 
     @staticmethod
@@ -777,7 +780,7 @@ class Service:
                 unknown = True
         return None if unknown else False
 
-    def _fill(self, day, slots, plan):
+    def _fill(self, day, slots, plan, started=None):
         """`plan` with upgrades added, while slots remain, that rule 3 lets join it: first ones
         that close an open exposure, then ones that open none (a release outside every
         advisory range of its package). Used when the rule 4 proof timed out: a plan that
@@ -788,7 +791,11 @@ class Service:
             return plan
         chosen, groups, cost = tally
         out = list(plan)
-        until = time.monotonic() + FILL_SECONDS
+        now = time.monotonic()
+        until = now + FILL_SECONDS
+        if started is not None:
+            until = min(until, started + REQUEST_SECONDS)
+        until = max(until, now + MIN_FILL_SECONDS)
         contexts: dict[str, Context] = {}
 
         def try_add(dep_id, pk, targets) -> bool:

@@ -249,6 +249,18 @@ class Baseline(unittest.TestCase):
         self.assertEqual({(u.package, u.version) for u in out},
                          {(pk("a"), key("2.0.0")), (pk("b"), key("2.0.0"))})
 
+    def test_an_expired_deadline_stops_the_walk_with_what_is_valid_so_far(self):
+        import deps
+        releases = deps.Shared({pk("a"): (key("1.0.0"), key("2.0.0"))}, {}, deadline=0.0)   # long past
+        deployments = {f"d{i:03}": baseline.Deployment(3, (0,), {pk("a"): key("1.0.0")}) for i in range(200)}
+        advisories = {"A": baseline.Advisory(pk("a"), ((None, key("2.0.0")),), 50, 0, None)}
+        fix_by = {(d, "A"): 90 for d in deployments}
+        out = baseline.plan(0, 500, deployments, releases, advisories, fix_by, releases.requires)
+        self.assertLess(len(out), 200)
+        self.assertTrue(all((u.package, u.version) == (pk("a"), key("2.0.0")) for u in out))
+        full = baseline.plan(0, 500, deployments, dict(releases), advisories, fix_by, {})
+        self.assertEqual(len(full), 200)
+
     def test_no_frozen_or_other_day_deployments_and_nothing_without_a_window(self):
         running = {pk("a"): key("1.0.0")}
         releases = {pk("a"): (key("1.0.0"), key("2.0.0"))}
