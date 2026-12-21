@@ -141,7 +141,8 @@ class Contract(Base):
     def test_exposure_lifecycle_and_summary(self):
         self.libz()
         status, got = self.get(OPS, "/exposures")
-        self.assertEqual(got["exposures"], [{"deployment_id": "d1", "advisory_id": "A1", "package": "libz",
+        self.assertEqual(got["exposures"], [{"deployment_id": "d1", "advisory_id": "A1",
+                                              "ecosystem": "plain", "package": "libz",
                                               "version": "1.0.0", "opened_day": 0, "fix_by": 30,
                                               "exploited": False, "overdue": False}])
         self.assertFalse(got["has_more"])
@@ -219,13 +220,14 @@ class Contract(Base):
         self.assertEqual(self.post(OPS, "/plans", {"day": 1, "slots": 5})[1]["plan"]["upgrades"], [])
         status, plan = self.post(OPS, "/plans", {"day": 7, "slots": 5})
         self.assertEqual((status, plan["plan"]["upgrades"]),
-                         (201, [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]))
+                         (201, [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz",
+                                 "version": "1.2.0"}]))
         self.assertEqual(self.post(OPS, "/plans", {"day": 7, "slots": 5})[1]["error"]["code"], "already_planned")
         self.assertEqual(self.post(OPS, "/plans", {"day": 0, "slots": 5})[1]["error"]["code"], "stale_time")
         self.assertEqual(self.post(OPS, "/plans", {"day": 14, "slots": 0})[1]["plan"]["upgrades"], [])
         # a plan changes nothing a deployment runs
         self.assertEqual(self.get(OPS, "/deployments/d1")[1]["deployment"]["packages"],
-                         [{"package": "libz", "version": "1.0.0"}])
+                         [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}])
 
     def test_concurrent_repeats_make_one_release(self):
         results = []

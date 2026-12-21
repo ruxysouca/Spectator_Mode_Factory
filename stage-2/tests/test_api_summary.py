@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import service as service_mod  # noqa: E402
 from state import State  # noqa: E402
-from vers import inside, parse_version  # noqa: E402
+from vers import inside, parse  # noqa: E402
 
 FEED, SCANNER, OPS = "feed-token", "scanner-token", "ops-token"
 
@@ -32,13 +32,22 @@ def make_reset(deployments=6, teams=3):
     }
 
 
+POOLS = {
+    "plain": ["1.0.0", "1.2.0", "1.10.0", "2.0.0"],
+    "wren": ["1.0.0", "1.0.0-rc.1", "1.0.0-alpha", "1.0.0+b1", "1.1.0", "2.0.0-1"],
+    "heron": ["1.0", "1.0.0", "1.0.post1", "1.0rc1", "2.0", "1!0.1", "1.1.dev0"],
+    "crane": ["1.0-1", "1.0", "1.0~rc1-1", "1.1-1", "0:1.1-1", "1.0+dfsg-1"],
+}
+PACKAGES = [("plain", "pa"), ("wren", "pa"), ("heron", "pa"), ("crane", "pb"), ("plain", "pb")]
+
+
 def brute_open(state):
     """The open exposure keys derived from scratch from what runs and the advisories."""
     found = set()
     for dep_id, dep in state.deps.items():
-        for package, (_, vt) in dep.pkgs.items():
+        for pk, (_, vt) in dep.pkgs.items():
             for adv in state.advs.values():
-                if adv.package == package and inside(vt, adv.ranges_t):
+                if adv.pk == pk and inside(vt, adv.ranges_t):
                     found.add((dep_id, adv.advisory_id))
     return found
 
@@ -50,59 +59,66 @@ class Consistency(unittest.TestCase):
         self.assertEqual(state.fix_by, {k: e.fix_by for k, e in state.exp.items()})
         for key, exposure in state.exp.items():
             self.assertEqual(exposure.late, state.hw > exposure.fix_by, key)
-        # every listed row agrees with the single-source weight arithmetic
         rows = state.export_exposures()
         self.assertEqual([(r["deployment_id"], r["advisory_id"]) for r in rows], sorted(state.exp))
         self.assertEqual(sum(r["overdue"] for r in rows), state.summary()["overdue"])
+        for eco in POOLS:
+            rows_eco, _ = state.exposure_page(None, None, None, 10 ** 6, eco)
+            self.assertEqual(rows_eco, [r for r in rows if r["ecosystem"] == eco])
 
     def run_sequence(self, seed, steps):
         rng = random.Random(seed)
         state = State(make_reset())
-        packages = ["pa", "pb", "pc", "pd"]
-        versions = {p: [] for p in packages}
+        released = {pk: [] for pk in PACKAGES}        # texts released, per package
         day, n_adv = 0, 0
         for _ in range(steps):
             day += rng.choice((0, 0, 0, 1, 1, 2, 5, 40, 200))
             roll = rng.random()
+            pk = rng.choice(PACKAGES)
+            eco, name = pk
             if roll < 0.25:
-                p = rng.choice(packages)
-                v = (rng.randint(0, 3), rng.randint(0, 3), rng.randint(0, 3))
-                if v in versions[p]:
+                text = rng.choice(POOLS[eco])
+                if parse(eco, text) in {parse(eco, t) for t in released[pk]}:
                     continue
-                versions[p].append(v)
-                state.apply({"t": "release", "package": p, "version": "%d.%d.%d" % v, "day": day})
+                released[pk].append(text)
+                state.apply({"t": "release", "ecosystem": eco, "package": name, "version": text,
+                             "day": day})
             elif roll < 0.45:
-                p = rng.choice([q for q in packages if versions[q]] or [None])
-                if p is None:
+                if not released[pk]:
                     continue
-                low = rng.choice([None] + versions[p])
-                high = rng.choice([None] + versions[p])
-                if low is not None and high is not None and not low < high:
+                low = rng.choice([None] + released[pk])
+                high = rng.choice([None] + released[pk])
+                if low is not None and high is not None and not parse(eco, low) < parse(eco, high):
                     low = None
                 n_adv += 1
-                state.apply({"t": "advisory", "advisory_id": f"A{n_adv}", "package": p,
-                             "ranges": [{"introduced": None if low is None else "%d.%d.%d" % low,
-                                         "fixed": None if high is None else "%d.%d.%d" % high}],
+                state.apply({"t": "advisory", "advisory_id": f"A{n_adv}", "ecosystem": eco,
+                             "package": name,
+                             "ranges": [{"introduced": low, "fixed": high}],
                              "severity": rng.choice((5, 39, 40, 69, 70, 89, 90, 100)),
                              "likelihood": 100, "day": day})
             elif roll < 0.65:
                 dep_id = rng.choice(sorted(state.deps))
-                chosen = rng.sample([q for q in packages if versions[q]],
-                                    k=rng.randint(0, len([q for q in packages if versions[q]])))
+                chosen = rng.sample([q for q in PACKAGES if released[q]],
+                                    k=rng.randint(0, len([q for q in PACKAGES if released[q]])))
                 state.apply({"t": "scan", "deployment_id": dep_id, "day": day,
-                             "packages": [[p, "%d.%d.%d" % rng.choice(versions[p])] for p in chosen]})
-            elif roll < 0.80:
+                             "packages": [[q[0], q[1], rng.choice(released[q])] for q in chosen]})
+            elif roll < 0.78:
                 open_adv = [a for a, adv in state.advs.items() if adv.exploited_day is None]
                 if not open_adv:
                     continue
                 state.apply({"t": "exploited", "advisory_id": rng.choice(open_adv), "day": day})
-            elif roll < 0.92:
-                ev = {"t": "change", "deployment_id": rng.choice(sorted(state.deps)), "day": day,
-                      "criticality": rng.randint(1, 5)}
-                state.apply(ev)
+            elif roll < 0.88:
+                state.apply({"t": "change", "deployment_id": rng.choice(sorted(state.deps)),
+                             "day": day, "criticality": rng.randint(1, 5)})
+            elif roll < 0.94:
+                if released[pk]:
+                    text = rng.choice(released[pk])
+                    if parse(eco, text) not in state.yanked.get(pk, ()):
+                        state.apply({"t": "yank", "ecosystem": eco, "package": name,
+                                     "version": text, "day": day})
             else:
-                state.apply({"t": "plan", "day": day, "slots": 1, "upgrades": []}) \
-                    if day not in state.plans else None
+                state.apply({"t": "freeze", "deployment_id": rng.choice(sorted(state.deps)),
+                             "from": day + 1, "until": day + 3, "day": day})
             self.check(state)
         return state
 
@@ -121,7 +137,6 @@ class Consistency(unittest.TestCase):
             log.append(json.loads(json.dumps(event)))
             real_apply(event)
         state.apply = recording
-        # reuse the random driver on this state object
         rng = random.Random(7)
         state.apply({"t": "release", "package": "pa", "version": "1.0.0", "day": 0})
         state.apply({"t": "release", "package": "pa", "version": "1.2.0", "day": 0})
@@ -131,7 +146,7 @@ class Consistency(unittest.TestCase):
                          "severity": rng.choice((10, 50, 80, 95)), "likelihood": 1, "day": n})
         for dep_id in sorted(state.deps):
             state.apply({"t": "scan", "deployment_id": dep_id, "day": 31,
-                         "packages": [["pa", "1.0.0"]]})
+                         "packages": [["pa", "1.0.0"]]})      # a stage-1 log: no ecosystem
         for n in range(0, 30, 3):
             state.apply({"t": "exploited", "advisory_id": f"A{n}", "day": 40})
         state.apply({"t": "change", "deployment_id": "d001", "day": 60, "criticality": 5})
@@ -141,6 +156,7 @@ class Consistency(unittest.TestCase):
             fresh.apply(event)
         self.assertEqual(fresh.summary(), state.summary())
         self.assertEqual(fresh.summary(), fresh.summary_slow())
+        self.assertEqual({r["ecosystem"] for r in fresh.export_exposures()}, {"plain"})
 
 
 class Dense(unittest.TestCase):

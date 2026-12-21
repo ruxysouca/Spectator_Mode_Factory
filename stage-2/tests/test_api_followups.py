@@ -17,6 +17,9 @@ import service as service_mod  # noqa: E402
 from test_api import A1, FEED, OPS, RESET, SCANNER, Base  # noqa: E402
 
 
+WANT = [("d1", ("plain", "libz"), (1, 2, 0))]
+
+
 class KeyLength(Base):
     def send(self, key_text, body):
         """POST /releases with a key written as UTF-8 bytes in the header."""
@@ -84,36 +87,37 @@ class FallbackLogging(unittest.TestCase):
 
     def module(self, plan_fn):
         return types.SimpleNamespace(Deployment=baseline.Deployment, Advisory=baseline.Advisory,
-                                     Upgrade=baseline.Upgrade, plan=plan_fn)
+                                     Upgrade=baseline.Upgrade, plan=plan_fn,
+                                     INTERFACE=baseline.INTERFACE)
 
     def test_raising_planner_is_logged_and_replaced(self):
         def boom(*_args):
             raise RuntimeError("optimizer exploded")
         plan, err = self.plan_with(self.module(boom))
-        self.assertEqual(plan, [("d1", "libz", (1, 2, 0))])
+        self.assertEqual(plan, WANT)
         self.assertIn("[plan-fallback]", err)
         self.assertIn("optimizer exploded", err)
 
     def test_rule_breaking_planner_is_logged_and_replaced(self):
         cases = {
-            "slots": lambda *a: [baseline.Upgrade("d1", "libz", (1, 2, 0))] * 6,
-            "unreleased": lambda *a: [baseline.Upgrade("d1", "libz", (9, 9, 9))],
+            "slots": lambda *a: [baseline.Upgrade("d1", "plain", "libz", (1, 2, 0))] * 6,
+            "unreleased": lambda *a: [baseline.Upgrade("d1", "plain", "libz", (9, 9, 9))],
             "rule 4 (empty)": lambda *a: [],
         }
         for name, fn in cases.items():
             plan, err = self.plan_with(self.module(fn))
-            self.assertEqual(plan, [("d1", "libz", (1, 2, 0))], name)
+            self.assertEqual(plan, WANT, name)
             self.assertIn("[plan-fallback]", err, name)
             self.assertIn("rule 3 or 4", err, name)
 
     def test_valid_planner_logs_nothing(self):
         plan, err = self.plan_with(self.module(baseline.plan))
-        self.assertEqual(plan, [("d1", "libz", (1, 2, 0))])
+        self.assertEqual(plan, WANT)
         self.assertEqual(err, "")
 
     def test_missing_planner_is_logged(self):
         plan, err = self.plan_with(None)
-        self.assertEqual(plan, [("d1", "libz", (1, 2, 0))])
+        self.assertEqual(plan, WANT)
         self.assertIn("planner module unavailable", err)
 
 
