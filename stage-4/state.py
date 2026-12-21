@@ -301,10 +301,13 @@ class State:
         return (1, 1 if over else 0, 1 if exploited else 0, risk)
 
     def _contrib(self, dep_id, adv, ep, sign, closed=_KEEP) -> None:
-        """Add (sign 1) or take away (-1) what `ep` adds to the summary of each day: the
-        points where its overdue state, weight or acceptance change, and its end."""
-        closed_day = ep.closed_day if closed is _KEEP else closed
-        opened = ep.opened_day
+        """Add (sign 1) or take away (-1) what `ep` adds to the summary of each day."""
+        self._span(dep_id, adv, ep.opened_day, ep.closed_day if closed is _KEEP else closed, sign)
+
+    def _span(self, dep_id, adv, opened, closed_day, sign) -> None:
+        """What an exposure open from day `opened` until day `closed_day` (None: still open)
+        adds to the summary of each day: the points where its overdue state, weight or
+        acceptance change, and its end."""
         if closed_day is not None and closed_day <= opened:
             return
         dep = self.deps[dep_id]
@@ -552,19 +555,23 @@ class State:
         old_pkgs = dep.pkgs
 
         def touched():
+            found = {}
             for advisory_id, lst in dep.eps.items():
-                adv = self.advs[advisory_id]
                 for ep in lst:
                     if ep.closed_day is None or ep.closed_day >= day or ep.opened_day >= day:
-                        yield adv, ep
-        for adv, ep in list(touched()):
-            self._contrib(dep_id, adv, ep, -1)
+                        key = (advisory_id, ep.opened_day, ep.closed_day)
+                        found[key] = found.get(key, 0) + 1
+            return found
+        before = touched()
         self._unindex_dep(dep_id, dep)
         self._truncate(dep, day, False)
         self._replay(dep, dep_id, dep.scans, day, 0)
         self._reindex_dep(dep_id, dep)
-        for adv, ep in list(touched()):
-            self._contrib(dep_id, adv, ep, 1)
+        after = touched()
+        for key in before.keys() | after.keys():     # the summary is told only of the
+            change = after.get(key, 0) - before.get(key, 0)   # exposures that changed
+            if change:
+                self._span(dep_id, self.advs[key[0]], key[1], key[2], change)
         for pk in old_pkgs:
             if pk not in dep.pkgs:
                 self.running[pk].discard(dep_id)
