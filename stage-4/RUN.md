@@ -84,8 +84,9 @@ curl http://localhost:8080/health
 
 From `stage-4/`: `python -m unittest discover -s tests` and `python -m unittest discover`
 (Python 3.12). Stage-4 tests: `tests/test_api_stage4.py`, `tests/test_bitemporal.py`,
-`tests/test_api_unreported.py` (fixture `tests/fixtures/stage3_export.json`). Benchmarks (not
-run by the suites): `tests/bench_s4.py`, `tests/bench_http_s4.py`, `bench_planner.py`,
+`tests/test_api_unreported.py`, `tests/test_known_cold.py` (fixture
+`tests/fixtures/stage3_export.json`). Benchmarks (not run by the suites): `tests/bench_s4.py`,
+`tests/bench_http_s4.py`, `tests/bench_known_s4.py`, `tests/bench_qa_known.py`, `bench_planner.py`,
 `tests/bench_pin.py`, `tests/bench_dense.py`, `tests/bench_chain.py`.
 
 ## Known limitation
@@ -104,8 +105,12 @@ Plan latency (measured by the builders; rule 4 is never traded for speed):
   Otherwise a plan with fewer upgrades than slots has been proved complete, and a plan with
   all slots used needs no proof. On the QA pin shape with 36 or 1000 slots the proof is
   unsettled and the plan ends in this fill path (about 0.83 s).
-- Stage 4: a burst of distinct-day plans can take up to about 3 s in total (builders' figure);
-  `docker stop` ends the process with exit code 137 (SIGKILL; state is safe).
+- Stage 4: a burst of 50 simultaneous distinct-day plans can take long in total; QA measured
+  up to 11.9 s on the dead-requirement shape, 13.9 s on pin and 2.6 s on chain. `docker stop`
+  ends the process with exit code 137 (state is safe).
+- `known` reads with up to 50 distinct `as_of`/`known` pairs in flight: Alpha measured under
+  0.4 s (QA to confirm). `POST /_test/import` on dense replay shapes takes about 6-8 s against
+  the 10 s limit (builders' and QA's figures).
 - Stage-3 note: a burst of distinct-day plans is served one at a time (about 0.6 s each on the dense
   requirement shape). 50 simultaneous `POST /plans` on distinct days can therefore exceed the
   1 s request limit on adversarial dense requirement shapes: about 29 s total (slowest 27.3 s)
