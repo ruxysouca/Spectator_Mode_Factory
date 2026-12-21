@@ -1,4 +1,5 @@
-"""Patch planner (DESIGN.md, "Ownership and interface"). Pure and deterministic: no I/O, no clock.
+"""Patch planner (DESIGN.md, "Ownership and interface"). Pure: no I/O, no input changed. The same input gives the
+same plan; only a request that is running out of time ranks less (see RANK_MARGIN).
 
 A package is keyed (ecosystem, name) and a version is any key that orders the versions of its
 package, equal exactly for the same version. The caller leaves out deployments that are frozen
@@ -23,6 +24,9 @@ How it works:
   go together.
 * While a slot is free everything that can still close an exposure is added, then deployments
   with nothing open ride along on paid releases that no advisory covers, at no cost.
+* Last, while a slot is still free, the service's own rule-4 question (`deps.bundle`) is asked
+  for every open pair of a tied deployment: a set this search gave up on is added, and the
+  answers stay in the request's memo for the service's check.
 
 Value of moving a deployment's package to a target release:
 
@@ -39,11 +43,17 @@ Upgrades worth nothing or less are taken only to fill a slot (rule 4).
 from __future__ import annotations
 
 import math
+import time
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush, heappushpop
 from itertools import accumulate
 from operator import sub
+
+try:
+    import deps                     # the service's bundle search and its per-request memo
+except ImportError:                 # the planner also runs without the service
+    deps = None
 
 P = tuple[str, str]           # (ecosystem, name)
 V = tuple                     # orders the versions of one package
@@ -96,6 +106,9 @@ RANK_NODES = 40             # per target
 PLAN_NODES = 15_000         # per plan, while ranking
 PLAN_ARCS = 4_000           # requirement pairs set up per plan, while ranking
 FILL_NODES = 2_000          # per target, when a slot is free
+# The service gives a plan request a deadline (`releases.deadline`, a time.monotonic() value).
+# Ranking sets stops this long before it, to leave time for filling slots and for the check.
+RANK_MARGIN = 0.15
 
 _EXPLOITED = 10             # spec §11
 _OVERDUE = 5                # spec §11
@@ -667,9 +680,10 @@ class _Search:
     """Greedy choice by what each new slot adds, over single upgrades, shared releases and
     sets of upgrades that go together."""
 
-    def __init__(self, draft: _Draft, packages: dict) -> None:
+    def __init__(self, draft: _Draft, packages: dict, stop: float | None = None) -> None:
         self.draft = draft
         self.packages = packages
+        self.stop = stop                        # time.monotonic() after which not to rank
         self.queue: list = []
         self.serial = 0
         self.shared: dict[tuple, list] = {}     # (package, target) -> [(alike, value)]
@@ -733,7 +747,7 @@ class _Search:
         if found is not None:
             return found
         found = self.ranked[key] = []
-        if self.nodes <= 0:
+        if self.nodes <= 0 or self.late():
             return found
         closing, gains, kept = packages[package].effect(held)
         n = config.index[package]
@@ -755,13 +769,16 @@ class _Search:
                 found.append((add, *unit.totals(packages, add)))
         return found
 
+    def late(self) -> bool:
+        return self.stop is not None and time.monotonic() > self.stop
+
     def offer(self, unit: _Unit) -> dict:
         """Queue the sets of upgrades that would close something on one deployment; returns
         their slot keys."""
         paid = self.draft.paid
         queued: dict = {}
         if unit.config is None:
-            if self.nodes <= 0 or self.arcs <= 0:
+            if self.nodes <= 0 or self.arcs <= 0 or self.late():
                 return queued
             unit.config = unit.build()
             self.arcs -= len(unit.config.arcs)
@@ -830,10 +847,10 @@ class _Search:
 
 
 def _choose(draft: _Draft, packages: dict, singles: list[tuple], groups: list[_Alike],
-            units: list[_Unit]) -> None:
+            units: list[_Unit], stop: float | None) -> None:
     """Choose what takes the slots. `singles` are (-value, deployment, package, version) for
     plain upgrades, `groups` the shared pairs, `units` the tied deployments."""
-    search = _Search(draft, packages)
+    search = _Search(draft, packages, stop)
     for alike in groups:
         for target, value in reversed(alike.scores):        # equal worth: the newer first
             if value > 0:
@@ -1071,7 +1088,9 @@ def plan(day: int, slots: int, deployments: dict[str, Deployment],
                 alike.mass += deployment.criticality * factors[deployment_id]
 
     draft = _Draft(slots)
-    _choose(draft, packages, singles, groups, units)
+    deadline = getattr(releases, "deadline", None)
+    _choose(draft, packages, singles, groups, units,
+            None if deadline is None else deadline - RANK_MARGIN)
 
     upgrades = [Upgrade(deployment_id, package, version)
                 for (deployment_id, package), version in draft.single.items()]
@@ -1081,7 +1100,72 @@ def plan(day: int, slots: int, deployments: dict[str, Deployment],
     upgrades += [Upgrade(unit.deployment_id, package, packages[package].targets[target])
                  for unit in units for package, target in sorted(unit.chosen.items())]
     upgrades += _ride_along(deployments, patchable, packages, draft, requires, upgrades)
+    if tied and deps is not None and isinstance(releases, deps.Shared):
+        upgrades += _close_gaps(slots, deployments, releases, advisories, fix_by, requires, tied,
+                                upgrades)
     return upgrades
+
+
+def _close_gaps(slots: int, deployments: dict[str, Deployment], releases, advisories: dict,
+                fix_by: dict, requires: dict, tied: dict[str, set],
+                upgrades: list[Upgrade]) -> list[Upgrade]:
+    """While a slot is free, ask `deps.bundle` about every open pair of a tied deployment left
+    out of the plan, as the service's check will, and add what it finds. `tied` has only
+    deployments that may be patched today. A search that gives up says nothing: the pair is
+    left to the check."""
+    chosen: dict[str, dict] = {}
+    paid: set = set()                   # shared releases that have their slot
+    taken = 0
+    for upgrade in upgrades:
+        chosen.setdefault(upgrade.deployment_id, {})[upgrade.package] = upgrade.version
+        if upgrade.package[0] == PLAIN:
+            taken += 1
+        else:
+            paid.add((upgrade.package, upgrade.version))
+    found: list[Upgrade] = []
+    # Deployments that run the same versions get the same answers, so each question is put once.
+    inventories: dict[str, tuple] = {}
+    refused: set = set()                # asked and answered "no set", since the last addition
+    for count, (deployment_id, advisory_id) in enumerate(fix_by):
+        if taken + len(paid) >= slots or (count & 255 == 0 and releases.expired()):
+            break
+        wanted = tied.get(deployment_id)
+        if not wanted:
+            continue
+        advisory = advisories[advisory_id]
+        package = advisory.package
+        mine = chosen.get(deployment_id, {})
+        if package not in wanted or package in mine:
+            continue
+        running = deployments[deployment_id].packages
+        targets = tuple(version for version in releases.get(package, ())
+                        if version > running[package]
+                        and not any(_within(version, low, high) for low, high in advisory.ranges))
+        if not targets:
+            continue
+        inventory = inventories.get(deployment_id)
+        if inventory is None:
+            inventory = inventories[deployment_id] = tuple(sorted(running.items()))
+        question = (inventory, tuple(sorted(mine.items())), package, targets)
+        if question in refused:
+            continue
+        try:
+            added = deps.bundle(running, mine, package, targets, releases, requires, paid,
+                                slots - taken - len(paid))
+        except deps.SearchLimit:
+            continue
+        if added is None:
+            refused.add(question)
+            continue
+        refused.clear()
+        for moved, version in sorted(added.items()):
+            chosen.setdefault(deployment_id, {})[moved] = version
+            if moved[0] == PLAIN:
+                taken += 1
+            else:
+                paid.add((moved, version))
+            found.append(Upgrade(deployment_id, moved, version))
+    return found
 
 
 def _ride_along(deployments: dict[str, Deployment], patchable: set[str],

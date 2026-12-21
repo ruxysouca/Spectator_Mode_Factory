@@ -512,9 +512,11 @@ class RandomRequirements(unittest.TestCase):
             with self.subTest(seed=seed, limit=limit):
                 self._check(random.Random(seed), fleet or random_dependent_fleet)
 
-    def _check(self, rng, fleet):
+    def _check(self, rng, fleet, offered=None):
         given = fleet(rng)
         day, slots, deployments, releases, advisories, fix_by, requires = copy.deepcopy(given)
+        if offered:
+            releases = offered(releases, requires)
 
         got = plan(day, slots, deployments, releases, advisories, fix_by, requires)
 
@@ -546,6 +548,78 @@ class RandomRequirements(unittest.TestCase):
                 self.assertIsNone(closing_set(dep.packages, open_on, releases, advisories,
                                               requires, moves, paid, free),
                                   (deployment_id, moves, free))
+
+
+class TriesEverything:
+    """Stands in for the service's deps module: `bundle` by trying every set."""
+
+    class SearchLimit(RuntimeError):
+        pass
+
+    class Shared(dict):
+        deadline = None
+
+        def __init__(self, releases, requires):
+            super().__init__(releases)
+
+        def expired(self):
+            return False
+
+    @staticmethod
+    def bundle(running, chosen, package, targets, releases, requires, paid, remaining):
+        others = sorted(set(running) - set(chosen) - {package})
+        options = [[None] + [v for v in releases.get(other, ()) if v > running[other]]
+                   for other in others]
+        for target, picked in itertools.product(targets, itertools.product(*options)):
+            added = {other: v for other, v in zip(others, picked) if v is not None}
+            added[package] = target
+            cost = sum(moved[0] == "plain" or (moved, v) not in paid for moved, v in added.items())
+            if cost <= remaining and holds_after(running, {**chosen, **added}, requires):
+                return added
+        return None
+
+
+class SharedProofs(RandomRequirements):
+    """The same random fleets with the planner's own searches switched off, so that only the
+    rule-4 questions it puts to `deps.bundle` can fill the slots."""
+
+    def test_keep_every_rule(self):
+        self._asked(TriesEverything)
+
+    def test_keep_every_rule_where_requirements_are_tangled(self):
+        if planner.deps is None:
+            self.skipTest("deps.py comes with the service")
+        self._asked(planner.deps)
+
+    test_keep_every_rule_when_the_ranking_search_is_cut_short = None
+
+    def _asked(self, deps):
+        with mock.patch.object(planner, "deps", deps), \
+                mock.patch.object(planner, "PLAN_NODES", 0), \
+                mock.patch.object(planner, "FILL_NODES", 0):
+            for seed in range(1500):
+                with self.subTest(seed=seed):
+                    self._check(random.Random(seed), random_dependent_fleet, deps.Shared)
+
+
+class Deadline(RandomRequirements):
+    """A request out of time ranks no sets, and still keeps every rule."""
+
+    class Late(dict):
+        deadline = 0.0
+
+        def __init__(self, releases, requires):
+            super().__init__(releases)
+
+    def test_keep_every_rule(self):
+        with mock.patch.object(planner._Search, "completions",
+                               side_effect=AssertionError("ranked past the deadline")):
+            for seed in range(500):
+                with self.subTest(seed=seed):
+                    self._check(random.Random(seed), random_dependent_fleet, self.Late)
+
+    test_keep_every_rule_where_requirements_are_tangled = None
+    test_keep_every_rule_when_the_ranking_search_is_cut_short = None
 
 
 def random_dependent_fleet(rng):
