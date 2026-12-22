@@ -188,7 +188,7 @@ The factory delivered all four stages in about 15 h 55 min, measured from the fi
 
 Stage 3 was the longest at 6 h 48 min. QA rejected the first candidate because two request types exceeded the 1-second limit, and the fixes needed two more long verification runs.
 
-Verification, not coding, was the main bottleneck. The QA Inspector tested one frozen version of the code at a time, so newer versions sometimes had to wait, and any later change had to be checked again. This made us slower, but it was worth it: QA's independent load tests found responses slower than the 1-second limit in Stages 1, 3 and 4, and the defects behind each rejection were fixed before acceptance. One limitation remains, documented in [stage-4/RUN.md](.\stage-4/RUN.md): large bursts of simultaneous plan requests for different days can still exceed 1 second.
+Verification, not coding, was the main bottleneck. The QA Inspector tested one frozen version of the code at a time, so newer versions sometimes had to wait, and any later change had to be checked again. This made us slower, but it was worth it: QA's independent load tests found responses slower than the 1-second limit in Stages 1, 3 and 4, and the defects behind each rejection were fixed before acceptance. One limitation remains, documented in [stage-4/RUN.md](stage-4/RUN.md): large bursts of simultaneous plan requests for different days can still exceed 1 second.
 
 | Agent | Runs on | Total Tokens | Output Tokens | Usage |
 |  ---  |   ---   |      ---     |       ---     |  ---  |
