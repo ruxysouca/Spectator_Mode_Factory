@@ -199,7 +199,7 @@ Verification, not coding, was the main bottleneck. The QA Inspector tested one f
 | the-qa-inspector | Claude Code, Sonnet 5.5 | 54M | 284K | about $21.70(**)|
 | the-devops-engineer | Copilot, Sonnet 5.5 | 28.9M | 126K | 1061.4 AI credits(*) |
 
-(*) *The AI credits came from a Copilot Pro subscription (1500 AI credits per month, of which about 780 were left when the session started), plus $18.62 of additional usage.*
+(*) *The AI credits came from a Copilot Pro subscription (1500 AI credits per month, of which about 780 were left when the session started), plus $18.68 of additional usage.*
 
 (**) The dollar figure is Band's list-price estimate, not a bill.
 
