@@ -228,7 +228,7 @@ This split of the developer's task significantly increased the workload size bef
 The GitHub Copilot runs on a Pro subscription providing 1500 AI credits per month. By the time the session started, only about 780 were left. We thought that the remaining credits would be enough, but it was not the case. The Coordinator and the DevOps Engineer actually used all of them, ending the entire team's work with the HTTP 402 error.
 The quick fix was to enable the additional usage, which we did by setting a $20 budget, but it was not enough - The agents weren't resuming their work.
 That was a big challenge we faced, we tried restarting the agents, resetting them, but nothing made them resume their work. The only way was to actually break the autonomy and prompt them to resume their work.
-In order to keep everything inside the rules, we presented this problem on the Discord help channel, where a moderator proposed to prompt the Coordinator as the DevOps Engineer and tell it to resume its work. We took this proposal, implemented it, and the agents were back to work.
+In order to keep everything inside the rules, we presented this problem on the Discord help channel, where a moderator (**ofermend**) proposed to prompt the Coordinator as the DevOps Engineer and tell it to resume its work. We took this proposal, implemented it, and the agents were back to work.
 
 * **Claude Session Limit**
 The Claude Pro subscription has a usage limit over a five-hour window, and exceeding that limit triggers a downtime. This was a challenge because it not only delays the final result, but also could stall the entire team by not automatically resuming the agent's work after the limit resets.
