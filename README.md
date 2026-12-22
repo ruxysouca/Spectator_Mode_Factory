@@ -1,8 +1,9 @@
 # Spectator Mode - Autonomous Factory
 
-**Team:** Spectator Mode
-**Track:** Exposure
-**Stages Delivered:** 1, 2, 3 and 4
+* **Team:** Spectator Mode
+* **Track:** Exposure
+* **Stages Delivered:** 1, 2, 3 and 4
+* **Video presentation:** [Watch on YouTube](https://youtu.be/ymO8zx9yeGI)
 
 This repository contains a service built by our team of six AI agents working together in one BAND room: the Coordinator, the Architect, the Alpha Builder, the Beta Builder, the QA Inspector and the DevOps Engineer.
 
