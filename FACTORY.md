@@ -230,6 +230,8 @@ The quick fix was to enable the additional usage, which we did by setting a $20 
 That was a big challenge we faced, we tried restarting the agents, resetting them, but nothing made them resume their work. The only way was to actually break the autonomy and prompt them to resume their work.
 In order to keep everything inside the rules, we presented this problem on the Discord help channel, where a moderator (**ofermend**) proposed to prompt the Coordinator as the DevOps Engineer and tell it to resume its work. We took this proposal, implemented it, and the agents were back to work.
 
+> *Note:* The prompt was initiated via BAND CLI under the DevOps Engineer identity, following the technical guidance provided by BAND support which explicitly confirmed that operational recovery without steering was acceptable. The message contained **no** engineering guidance, debugging assistance, additional requirements or implementation decisions.
+
 * **Claude Session Limit**
 The Claude Pro subscription has a usage limit over a five-hour window, and exceeding that limit triggers a downtime. This was a challenge because it not only delays the final result, but also could stall the entire team by not automatically resuming the agent's work after the limit resets.
 The fix we found was to activate the additional usage only when the limit was close to being exhausted. So for Claude #1 we bought $5 worth of tokens (from which $1.54 were used), and for Claude #2 $10 (from which $9.01 were used).
