@@ -3,21 +3,21 @@
   "sessions": 4,
   "models": {
     "claude-sonnet-5-5": {
-      "input": 470,
-      "cache_write": 963526,
-      "cache_read": 33054168,
-      "output": 271445,
+      "input": 2792,
+      "cache_write": 8839561,
+      "cache_read": 252608245,
+      "output": 1603093,
       "first": "2026-12-21T07:26:15.848Z",
-      "last": "2026-12-21T09:08:16.319Z",
+      "last": "2026-12-21T23:18:42.603Z",
       "sessions": 3
     },
     "gpt-6.3-astra": {
-      "input": 48879,
+      "input": 464148,
       "cache_write": 0,
-      "cache_read": 548504,
-      "output": 2680,
+      "cache_read": 5337057,
+      "output": 13244,
       "first": "2026-12-21T07:26:17.396Z",
-      "last": "2026-12-21T09:08:06.508Z",
+      "last": "2026-12-21T20:40:43.103Z",
       "sessions": 1
     }
   }
